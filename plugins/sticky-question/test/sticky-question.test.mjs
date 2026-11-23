@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import {
-  flatten, latestQuestion, turnRowSelector, findTurnRow, findScrollRoot, scrollRowToTop,
-  scrollRowIntoView, scrollBehavior, chipLabel, clip,
+  flatten, latestOutlineQuestion, latestQuestion, pickQuestion, turnRowSelector, findTurnRow,
+  findScrollRoot, scrollRowToTop, scrollRowIntoView, scrollBehavior, chipLabel, clip,
 } from '../lib/logic.mjs'
 import { buildClient } from '../scripts/build.mjs'
 
@@ -15,23 +15,43 @@ test('flatten collapses whitespace and tolerates missing text', () => {
   assert.equal(flatten(42), '42')
 })
 
-test('latestQuestion picks the newest turn that has prompt text', () => {
+test('latestOutlineQuestion reads the turnOutline projection', () => {
+  const outline = { turns: [{ turn: 0, seq: 1, prompt: 'first', response: '' }, { turn: 1, seq: 9, prompt: ' second  question ', response: '' }], draft: '' }
+  assert.deepEqual(latestOutlineQuestion(outline), { turn: 1, prompt: 'second question' })
+  // A turn whose prompt has not landed yet is skipped, not shown blank.
+  assert.deepEqual(
+    latestOutlineQuestion({ turns: [{ turn: 0, prompt: 'a' }, { turn: 1, prompt: '' }], draft: '' }),
+    { turn: 0, prompt: 'a' },
+  )
+  for (const value of [undefined, null, {}, { turns: null }, { turns: 'x' }]) assert.equal(latestOutlineQuestion(value), null)
+  assert.equal(latestOutlineQuestion({ turns: [] }), null)
+  assert.equal(latestOutlineQuestion({ turns: [{ turn: -1, prompt: 'x' }] }), null)
+  assert.equal(latestOutlineQuestion({ turns: [{ turn: 1.5, prompt: 'x' }] }), null)
+  assert.equal(latestOutlineQuestion({ turns: [{ turn: Number.NaN, prompt: 'x' }] }), null)
+})
+
+test('latestQuestion reads the chat navigation list', () => {
   const items = [
     { turn: 0, prompt: 'first' },
     { turn: 1, prompt: '  second\nquestion ' },
     { turn: 2, prompt: '' },
   ]
   assert.deepEqual(latestQuestion(items), { turn: 1, prompt: 'second question' })
-  assert.deepEqual(latestQuestion([{ turn: 9, prompt: 'only' }]), { turn: 9, prompt: 'only' })
+  for (const value of [undefined, null, {}, 'items', []]) assert.equal(latestQuestion(value), null)
+  assert.equal(latestQuestion([null, undefined, 7]), null)
 })
 
-test('latestQuestion rejects shapes it cannot trust', () => {
-  for (const value of [undefined, null, {}, 'items', []]) assert.equal(latestQuestion(value), null)
-  assert.equal(latestQuestion([{ turn: 3, prompt: '   ' }]), null)
-  assert.equal(latestQuestion([{ turn: -1, prompt: 'x' }]), null)
-  assert.equal(latestQuestion([{ turn: 1.5, prompt: 'x' }]), null)
-  assert.equal(latestQuestion([{ turn: Number.NaN, prompt: 'x' }]), null)
-  assert.equal(latestQuestion([null, undefined, 7]), null)
+test('pickQuestion prefers the projection and falls back to navigation', () => {
+  const outline = { turns: [{ turn: 4, prompt: 'from outline' }] }
+  const items = [{ turn: 4, prompt: 'from navigation' }]
+  assert.deepEqual(pickQuestion(outline, items), { turn: 4, prompt: 'from outline' })
+  // The projection is the whole-log source: an older turn still wins over a
+  // navigation list that has not paged that far.
+  assert.deepEqual(pickQuestion({ turns: [{ turn: 2, prompt: 'older but known' }] }, items), { turn: 2, prompt: 'older but known' })
+  assert.deepEqual(pickQuestion({ turns: [] }, items), { turn: 4, prompt: 'from navigation' })
+  assert.deepEqual(pickQuestion(null, items), { turn: 4, prompt: 'from navigation' })
+  assert.equal(pickQuestion(undefined, undefined), null)
+  assert.equal(pickQuestion({ turns: [] }, []), null)
 })
 
 test('turnRowSelector and findTurnRow address only rendered rows', () => {
@@ -54,15 +74,11 @@ test('findScrollRoot prefers the nearest ancestor transcript over the page', () 
   const previous = globalThis.document
   globalThis.document = { querySelector: () => far }
   try {
-    // An ancestor that owns a transcript wins, so an embedded transcript elsewhere
-    // on the page is never scrolled by a click on this chip.
     const parent = { querySelector: selector => (selector === '[data-conversation-scroll]' ? near : null) }
     assert.equal(findScrollRoot({ parentElement: parent }), near)
-    // No owning ancestor falls back to the page document.
     assert.equal(findScrollRoot({ parentElement: null }), far)
     assert.equal(findScrollRoot(undefined), far)
     assert.equal(findScrollRoot(null), far)
-    // A malformed ancestor is skipped, not fatal.
     const broken = { querySelector: () => { throw new Error('boom') }, parentElement: null }
     assert.equal(findScrollRoot({ parentElement: broken }), far)
   } finally { globalThis.document = previous }
@@ -77,16 +93,13 @@ test('scrollRowToTop lands the row 24px below the scrollport top', () => {
   const row = { getBoundingClientRect: () => ({ top: 500 }) }
   assert.equal(scrollRowToTop(root, row, 'smooth', 24), true)
   assert.deepEqual(calls, [[376, 'smooth']])
-  // Already aligned: no scroll is requested at all.
   const aligned = { getBoundingClientRect: () => ({ top: 124 }) }
   assert.equal(scrollRowToTop(root, aligned, 'smooth', 24), true)
   assert.equal(calls.length, 1)
-  // Missing geometry reports failure so the caller can fall back.
   assert.equal(scrollRowToTop(null, row, 'smooth', 24), false)
   assert.equal(scrollRowToTop(root, null, 'smooth', 24), false)
   assert.equal(scrollRowToTop({}, row, 'smooth', 24), false)
   assert.equal(scrollRowToTop(root, {}, 'smooth', 24), false)
-  // A scrollTop-only container still works, and the default offset is 24.
   const plain = { getBoundingClientRect: () => ({ top: 0 }), scrollTop: 10 }
   assert.equal(scrollRowToTop(plain, { getBoundingClientRect: () => ({ top: 100 }) }, 'auto'), true)
   assert.equal(plain.scrollTop, 86)
@@ -116,7 +129,6 @@ test('clip bounds a pathological prompt', () => {
   assert.equal(clip('abc', 10), 'abc')
   assert.equal(clip('abcdef', 4), 'abc…')
   assert.equal(clip(undefined, 4), '')
-  // A non-positive or non-integer limit falls back to 200.
   const long = 'x'.repeat(250)
   assert.equal(clip(long, 0), `${'x'.repeat(199)}…`)
   assert.equal(clip(long, -3), `${'x'.repeat(199)}…`)
@@ -126,7 +138,15 @@ test('clip bounds a pathological prompt', () => {
 const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 test('shipped client matches source logic and locale JSON', () => assert.equal(client, buildClient()))
 
-function harness({ items = [{ turn: 3, prompt: 'what broke?' }], language = 'en', row = null, useChat } = {}) {
+// Options are read off the bag by key so an explicit `undefined` (a missing
+// session, a missing projection) survives instead of falling back to a default.
+function harness(options = {}) {
+  const outline = 'outline' in options ? options.outline : { turns: [{ turn: 3, prompt: 'what broke?' }] }
+  const items = 'items' in options ? options.items : null
+  const language = 'language' in options ? options.language : 'en'
+  const row = 'row' in options ? options.row : null
+  const sessionId = 'sessionId' in options ? options.sessionId : 'local'
+  const omit = 'omit' in options ? options.omit : []
   let plugin, Component
   // State cells persist across renders, like a real component instance, so a
   // hover or click handler can be observed through the next render.
@@ -144,10 +164,6 @@ function harness({ items = [{ turn: 3, prompt: 'what broke?' }], language = 'en'
     },
     useEffect() {},
   }
-  // The factory reads `document` and `matchMedia` from its own vm global, so the
-  // sandbox object is what the test has to adjust — not `globalThis`.
-  // `document.querySelector` finds the scroll container; the container answers the
-  // turn-row query, exactly like the real transcript DOM.
   const scrolled = []
   const root = {
     getBoundingClientRect: () => ({ top: 0 }),
@@ -186,11 +202,10 @@ function harness({ items = [{ turn: 3, prompt: 'what broke?' }], language = 'en'
       },
     },
   })
-  const props = {
-    sessionId: 'local',
-    useChat: useChat === undefined
-      ? select => select({ navigation: { items: () => items } })
-      : useChat,
+  const props = { sessionId }
+  if (!omit.includes('useProjection')) props.useProjection = key => (key === 'turnOutline' ? outline : undefined)
+  if (!omit.includes('useChat')) {
+    props.useChat = select => select({ navigation: { items: () => items } })
   }
   return {
     render() {
@@ -202,24 +217,52 @@ function harness({ items = [{ turn: 3, prompt: 'what broke?' }], language = 'en'
   }
 }
 
-test('header chip renders the latest question and jumps to its turn', () => {
+test('header chip renders the projection question and jumps to its turn', () => {
   const h = harness({ row: {} })
   const chip = h.render().children[0]
   assert.equal(chip.type, 'button')
   assert.equal(chip.children[1].children[0], 'Turn 3 · what broke?')
   assert.equal(chip.props.title, 'Jump to your question in turn 3: what broke?')
   assert.match(chip.props['aria-label'], /^Turn 3 · what broke\? — /)
-  assert.equal(chip.props['data-sticky-question'], 'true')
+  assert.equal(chip.props['data-sticky-question'], '3')
   chip.props.onClick({ currentTarget: { parentElement: null } })
   // Landed like DSH's own rail: 500 - 0 - 24.
   assert.deepEqual(h.scrolled, ['by:476/smooth'])
 })
 
-test('chip hides without a question and uses Vietnamese strings', () => {
-  assert.equal(harness({ items: [{ turn: 1, prompt: ' ' }] }).render(), null)
+test('the chip still works without the chat hook, which is the 0.2.3 fallback', () => {
+  const h = harness({ omit: ['useChat'], row: {} })
+  const chip = h.render().children[0]
+  assert.equal(chip.children[1].children[0], 'Turn 3 · what broke?')
+  chip.props.onClick({ currentTarget: { parentElement: null } })
+  assert.deepEqual(h.scrolled, ['by:476/smooth'])
+})
+
+test('the chip falls back to chat navigation when the projection is empty', () => {
+  const h = harness({ outline: { turns: [] }, items: [{ turn: 7, prompt: 'from navigation' }] })
+  assert.equal(h.render().children[0].children[1].children[0], 'Turn 7 · from navigation')
+})
+
+test('with no question yet the chip is a disabled placeholder, not absent', () => {
+  const h = harness({ outline: { turns: [] }, items: [] })
+  const chip = h.render().children[0]
+  assert.equal(chip.props.disabled, true)
+  assert.equal(chip.props['data-sticky-question'], 'empty')
+  assert.equal(chip.props.title, 'No question yet — send a message and it appears here')
+  assert.equal(chip.children[1].children[0], 'No question yet')
+})
+
+test('no session open renders nothing', () => {
+  assert.equal(harness({ sessionId: undefined }).render(), null)
+  assert.equal(harness({ sessionId: null }).render(), null)
+})
+
+test('Vietnamese strings follow the active locale', () => {
   const chip = harness({ language: 'vi-VN', row: {} }).render().children[0]
   assert.equal(chip.children[1].children[0], 'Lượt 3 · what broke?')
   assert.equal(chip.props.title, 'Quay lại câu hỏi của bạn ở lượt 3: what broke?')
+  const empty = harness({ language: 'vi', outline: { turns: [] }, items: [] }).render().children[0]
+  assert.equal(empty.children[1].children[0], 'Chưa có câu hỏi')
 })
 
 test('an unrendered turn reports it beside the label and keeps the question', () => {
@@ -228,7 +271,6 @@ test('an unrendered turn reports it beside the label and keeps the question', ()
   assert.deepEqual(h.scrolled, [])
   chip.props.onClick({ currentTarget: { parentElement: null } })
   assert.deepEqual(h.scrolled, [])
-  // The notice is its own state cell, and the label is untouched.
   assert.deepEqual(h.writes, [true])
   const after = h.render()
   assert.equal(after.children[0].children[1].children[0], 'Turn 3 · what broke?')
@@ -255,8 +297,10 @@ test('the chip never claims more than a third of the viewport', () => {
   assert.equal(chip.props.style.height, 24)
 })
 
-test('a missing chat hook or snapshot renders nothing instead of throwing', () => {
-  assert.equal(harness({ useChat: null }).render(), null)
-  assert.equal(harness({ useChat: select => select(null) }).render(), null)
-  assert.equal(harness({ useChat: select => select({}) }).render(), null)
+test('a missing hook or snapshot renders the placeholder instead of throwing', () => {
+  const none = harness({ omit: ['useChat', 'useProjection'], outline: undefined, items: undefined })
+  assert.equal(none.render().children[0].props.disabled, true)
+  assert.equal(none.render().children[0].props['data-sticky-question'], 'empty')
+  const snapshotless = harness({ useChat: null, items: null, outline: undefined })
+  assert.equal(snapshotless.render().children[0].props.disabled, true)
 })

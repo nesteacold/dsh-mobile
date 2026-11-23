@@ -27,29 +27,50 @@ the pin is off by default). Both are rejected: this repo builds its own plugin i
    chip's own ancestor chain first, so an embedded or split transcript elsewhere on the page is
    never moved; the page document is only a fallback. When that row is not rendered (turn not
    loaded), the chip reports it inline and changes nothing else.
-4. No DSH file, service or DOM is written: the plugin reads the public `useChat` snapshot that the
-   chat package provides to session-scoped slots, and reads `data-chat-turn` to find the row. It
-   registers no Host listener and wraps nothing.
-5. Empty sessions, sessions without a prompt, and any snapshot shape that does not match return
-   `null` — no empty chip, no throw.
-6. Locale: English and Vietnamese strings in `locale/`; the active DSH locale selects the language.
-7. Tests: pure logic (latest-turn selection, prompt flattening, turn lookup fallback, transcript
-   resolution), the slot registration contract, the component render/click behaviour with a fake
-   `useChat`, a missing hook or snapshot degrading to no chip, and the generated `lib/client.js`
-   matching `src/client.js` + logic + locale JSON. Gate: `npm test` in `plugins/sticky-question` and
-   `node tools/scan-pii.mjs` for the repo.
+4. No DSH file, service or DOM is written: the plugin reads the public `turnOutline` session
+   projection (`useProjection('turnOutline')`, with the chat `useChat` navigation list as fallback)
+   and reads `data-chat-turn` to find the row. It registers no Host listener and wraps nothing.
+5. A session with no question yet renders a disabled “No question yet” placeholder rather than
+   nothing, so the chip's presence in the header never depends on hidden state; no session open
+   renders nothing. Any hook or snapshot shape that does not match degrades to the placeholder
+   instead of throwing.
+6. When the `useChat` hook is absent the chip still works from the projection alone — the 0.2.3
+   layout difference that made the first version silently render nothing.
+7. Locale: English and Vietnamese strings in `locale/`; the active DSH locale selects the language.
+8. Tests: pure logic (projection and navigation selection, preference order, prompt flattening, turn
+   lookup fallback, transcript resolution, scroll landing), the slot registration contract, the
+   component render/click behaviour with a fake hook set, the no-question placeholder, no-session
+   case, a missing hook degrading safely, and the generated `lib/client.js` matching `src/client.js`
+   + logic + locale JSON. Gate: `npm test` in `plugins/sticky-question` and `node tools/scan-pii.mjs`
+   for the repo.
 
-## Facts used (read from installed DSH 0.2.2-rc.5 source)
+## Facts used (read from installed DSH source)
 
 - `dsh-client-ui-chat` provides the session-scoped standard hook `chat`
   (`ctx.uiSession.provide({ hooks: ['chat'], … })`), exposed to slots as `useChat(selector)`.
 - The chat snapshot exposes `navigation.items()` → `{ turn, prompt, response, anchor }[]`, sorted by
-  turn; the chat view itself builds its turn rail from the same list.
+  turn; the chat view itself builds its turn rail from the same list. It only covers paged-in turns.
+- `dsh-client-ui-session` publishes `BUILTIN_SOURCE` with `hooks: ['session']`, `keyedHooks:
+  ['projection']`, `props: ['sessionId']`, so every session-scoped slot receives `sessionId` and a
+  `useProjection(key)` hook directly from the renderer.
+- `@deepseek-ai/dsh-session-turn-outline` registers the `turnOutline` projection unit
+  (`key: "turnOutline"`, state `{ turns: [{ turn, seq, prompt, response }], draft }`). It is a pure
+  fold of `turn/start`, the first human prompt and the final response over the whole log, and it is
+  what the chat rail renders from, so it also covers turns outside the client's paged window.
 - Flow rows in the transcript carry `data-chat-turn="<turn>"` and live under
   `[data-conversation-scroll]`; the first row of a turn is the user message.
 - `conversation.session.header.utilities` is a `kind: 'list'`, `scope: 'session'` slot rendered in the
   session header beside the native `⋯` menu button, so it allocates space and never overlaps the
-  transcript.
+  transcript. Unchanged in 0.2.3-alpha.2.
+
+## Revision (2026-11-23, owner report “chưa thấy tính năng hoạt động”)
+
+The first version read only `useChat` and returned `null` when that hook was absent, so any change
+in how the chat package publishes its hook made the plugin disappear without a trace. Fixed by
+making `turnOutline` the primary source (a built-in projection available to every session-scoped
+slot, independent of pagination), keeping `useChat` only as a fallback, never conditioning a hook on
+its prop, and rendering a visible placeholder before the first question so a missing chip is
+unambiguously a load failure rather than hidden state.
 
 ## Scope
 

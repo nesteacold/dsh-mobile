@@ -8,26 +8,55 @@ export function flatten(text) {
 }
 
 /**
- * Pick the most recent turn that carries prompt text.
+ * Latest turn with prompt text from the `turnOutline` projection.
  *
- * The chat snapshot exposes `navigation.items()` as `{ turn, prompt, response,
- * anchor }`, ordered by turn. A turn with an empty prompt (a command turn, or a
- * turn still being recorded) is skipped rather than shown as an empty chip.
+ * `turnOutline` is DSH's whole-log fold: `{ turns: [{ turn, seq, prompt,
+ * response }], draft }`. It covers turns outside the client's paged window,
+ * which is why it is the primary source; its `prompt` is already a collapsed,
+ * length-bounded preview.
+ */
+export function latestOutlineQuestion(outline) {
+  const turns = outline !== null && typeof outline === 'object' ? outline.turns : null
+  if (!Array.isArray(turns)) return null
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const question = turnQuestion(turns[index])
+    if (question !== null) return question
+  }
+  return null
+}
+
+/**
+ * Latest turn with prompt text from the chat snapshot's `navigation.items()`.
  *
- * @returns `{ turn, prompt }` or `null` when no turn has prompt text.
+ * Used when the projection is unavailable. A turn with an empty prompt (a
+ * command turn, or one still being recorded) is skipped rather than shown as an
+ * empty chip.
  */
 export function latestQuestion(items) {
   if (!Array.isArray(items)) return null
   for (let index = items.length - 1; index >= 0; index -= 1) {
-    const item = items[index]
-    if (item === null || typeof item !== 'object') continue
-    const turn = Number(item.turn)
-    if (!Number.isSafeInteger(turn) || turn < 0) continue
-    const prompt = flatten(item.prompt)
-    if (prompt.length === 0) continue
-    return { turn, prompt }
+    const question = turnQuestion(items[index])
+    if (question !== null) return question
   }
   return null
+}
+
+/** `{ turn, prompt }` for one outline or navigation entry, or `null`. */
+function turnQuestion(item) {
+  if (item === null || typeof item !== 'object') return null
+  const turn = Number(item.turn)
+  if (!Number.isSafeInteger(turn) || turn < 0) return null
+  const prompt = flatten(item.prompt)
+  if (prompt.length === 0) return null
+  return { turn, prompt }
+}
+
+/**
+ * Pick the question to show, preferring the projection and falling back to the
+ * chat navigation list. Returns `null` when neither source has a question yet.
+ */
+export function pickQuestion(outline, items) {
+  return latestOutlineQuestion(outline) ?? latestQuestion(items)
 }
 
 /** The DOM attribute DSH puts on every transcript row of a turn. */
@@ -120,7 +149,7 @@ export function scrollBehavior(reducedMotion) {
   return reducedMotion === true ? 'auto' : 'smooth'
 }
 
-/** Fill the chip label template; unknown placeholders are left untouched. */
+/** Fill a label template; unknown placeholders are left untouched. */
 export function chipLabel(strings, question) {
   if (typeof strings !== 'string' || question === null || question === undefined) return ''
   return strings.replace('{turn}', String(question.turn)).replace('{question}', question.prompt)

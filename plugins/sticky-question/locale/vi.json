@@ -6,5 +6,7 @@
   },
   "label": "Lượt {turn} · {question}",
   "action": "Quay lại câu hỏi của bạn ở lượt {turn}: {question}",
-  "missing": "Lượt {turn} chưa được tải — cuộn lên để tải"
+  "missing": "Lượt {turn} chưa được tải — cuộn lên để tải",
+  "empty": "Chưa có câu hỏi nào — gửi một tin nhắn để nó hiện ở đây",
+  "emptyLabel": "Chưa có câu hỏi"
 }

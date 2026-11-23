@@ -11,9 +11,11 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
-        function StickyQuestion({ useChat, sessionId }) {
-          // Hook order must not depend on the props: use a no-op reader when the
-          // `chat` standard hook is absent instead of returning before the hooks.
+        function StickyQuestion({ useChat, useProjection, sessionId }) {
+          // Both sources are read unconditionally so the hook order never depends
+          // on props. `turnOutline` is DSH's whole-log projection and is always
+          // present in a session scope; `useChat` is provided by the chat package.
+          const outline = typeof useProjection === 'function' ? useProjection('turnOutline') : null
           const readChat = typeof useChat === 'function' ? useChat : () => null
           const items = readChat(snapshot => (snapshot && snapshot.navigation ? snapshot.navigation.items() : null))
           const language = React.useSyncExternalStore(
@@ -22,15 +24,51 @@ window.__ModuleLoader__.load({
           const [missing, setMissing] = React.useState(false)
           const [hover, setHover] = React.useState(false)
           const [focus, setFocus] = React.useState(false)
-          const question = latestQuestion(items)
+          const question = pickQuestion(outline, items)
 
           // A new session or a new turn clears a stale "not loaded" state.
           React.useEffect(() => { setMissing(false) }, [sessionId, question === null ? null : question.turn])
 
-          if (question === null) return null
+          // No session open: the header has no conversation to summarise.
+          if (sessionId === undefined || sessionId === null) return null
+
+          const active = hover || focus
+          const buttonStyle = {
+            display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0,
+            // Never take more than roughly a third of a narrow window: the
+            // header's title cluster is the only shrinkable item.
+            maxWidth: 'min(340px, 34vw)', height: 24, padding: '0 8px',
+            background: active ? 'var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12))' : 'transparent',
+            border: 'none', borderRadius: 'var(--dsw-radius-md, 6px)',
+            font: 'inherit', fontSize: 12, lineHeight: '16px',
+            color: 'var(--dsw-alias-label-secondary, #888888)',
+            cursor: 'pointer', transition: 'background 120ms ease',
+          }
+          const pin = h('svg', {
+            width: 12, height: 12, viewBox: '0 0 20 20', fill: 'currentColor',
+            'aria-hidden': true, style: { flex: 'none', display: 'block' },
+          }, h('path', { d: PIN_PATH }))
+
+          // Before the first exchange there is no question to pin. The chip still
+          // shows, so the feature is discoverable and its absence from the header
+          // is never ambiguous.
+          if (question === null) {
+            return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 } },
+              h('button', {
+                type: 'button',
+                title: strings.empty,
+                'aria-label': strings.empty,
+                'data-sticky-question': 'empty',
+                disabled: true,
+                style: { ...buttonStyle, cursor: 'default', opacity: 0.55 },
+              }, pin, h('span', {
+                style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+              }, strings.emptyLabel)),
+            )
+          }
+
           const text = clip(question.prompt, 200)
           const visible = chipLabel(strings.label, { turn: question.turn, prompt: text })
-          const active = hover || focus
           return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 } },
             h('button', {
               type: 'button',
@@ -38,22 +76,12 @@ window.__ModuleLoader__.load({
               // hovering a pasted log cannot build a huge native tooltip.
               title: chipLabel(strings.action, { turn: question.turn, prompt: clip(question.prompt, 120) }),
               'aria-label': `${visible} — ${chipLabel(strings.action, { turn: question.turn, prompt: clip(question.prompt, 120) })}`,
-              'data-sticky-question': 'true',
+              'data-sticky-question': String(question.turn),
               onPointerEnter: () => setHover(true),
               onPointerLeave: () => setHover(false),
               onFocus: () => setFocus(true),
               onBlur: () => setFocus(false),
-              style: {
-                display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0,
-                // Never take more than roughly a third of a narrow window: the
-                // header's title cluster is the only shrinkable item.
-                maxWidth: 'min(340px, 34vw)', height: 24, padding: '0 8px',
-                background: active ? 'var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12))' : 'transparent',
-                border: 'none', borderRadius: 'var(--dsw-radius-md, 6px)',
-                font: 'inherit', fontSize: 12, lineHeight: '16px',
-                color: 'var(--dsw-alias-label-secondary, #888888)',
-                cursor: 'pointer', transition: 'background 120ms ease',
-              },
+              style: buttonStyle,
               onClick(event) {
                 // The chip's own ancestor chain identifies this transcript, so an
                 // embedded or split transcript elsewhere on the page is not moved.
@@ -73,15 +101,9 @@ window.__ModuleLoader__.load({
                 }
                 setMissing(false)
               },
-            },
-              h('svg', {
-                width: 12, height: 12, viewBox: '0 0 20 20', fill: 'currentColor',
-                'aria-hidden': true, style: { flex: 'none', display: 'block' },
-              }, h('path', { d: PIN_PATH })),
-              h('span', {
-                style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
-              }, visible),
-            ),
+            }, pin, h('span', {
+              style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+            }, visible)),
             // The notice sits beside the label instead of replacing it, so the
             // question text never disappears, and it is announced.
             missing && h('span', {
