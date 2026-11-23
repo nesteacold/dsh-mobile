@@ -1,0 +1,20 @@
+{
+  "name": "@dsh-ext/sticky-question",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Keeps the latest user question visible in the session header and jumps back to its turn (spec 072).",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["lib", "locale/*.json", "cordis.patch.yml", "README.md", "docs", "icon.svg"],
+  "scripts": { "build": "node scripts/build.mjs", "test": "node --test test/*.test.mjs" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-locale"] } },
+  "engines": { "dsh": ">=0.2.2-rc.5 <0.3.0-0", "node": "^24.22.3 || >=26.13.1" },
+  "license": "MIT"
+}

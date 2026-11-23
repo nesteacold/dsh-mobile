@@ -1,0 +1,10 @@
+{
+  "meta": {
+    "title": "Ghim câu hỏi",
+    "description": "Giữ câu hỏi gần nhất hiện trên thanh đầu hội thoại và quay lại đúng lượt đó.",
+    "detail": "docs/DETAIL.md"
+  },
+  "label": "Lượt {turn} · {question}",
+  "action": "Quay lại câu hỏi của bạn ở lượt {turn}: {question}",
+  "missing": "Lượt {turn} chưa được tải — cuộn lên để tải"
+}

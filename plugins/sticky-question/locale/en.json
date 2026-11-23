@@ -1,0 +1,10 @@
+{
+  "meta": {
+    "title": "Sticky question",
+    "description": "Keeps your latest question visible in the session header and jumps back to that turn.",
+    "detail": "docs/DETAIL.md"
+  },
+  "label": "Turn {turn} · {question}",
+  "action": "Jump to your question in turn {turn}: {question}",
+  "missing": "Turn {turn} is not loaded — scroll up to load it"
+}
