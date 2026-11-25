@@ -73,7 +73,14 @@ function normaliseKey(key: string): string {
 function isSensitiveKey(key: string, options: RedactOptions): boolean {
   const k = normaliseKey(key);
   if (options.extraKeys?.some((extra) => normaliseKey(extra) === k)) return true;
-  return SENSITIVE_KEYS.includes(k);
+  return isSensitiveKeyName(key);
+}
+
+/** Spec 069 — public, normalized sensitive-key test for display code (no options). */
+export function isSensitiveKeyName(key: string): boolean {
+  const normalised = normaliseKey(key);
+  return SENSITIVE_KEYS.some((sensitive) => normaliseKey(sensitive) === normalised)
+    || normalised.endsWith('secret');
 }
 
 function isArgumentKey(key: string): boolean {

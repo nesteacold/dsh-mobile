@@ -6,7 +6,26 @@
 
 export type MessageRole = 'user' | 'assistant' | 'tool' | 'system' | 'other';
 
+/**
+ * Spec 067 — LOCAL image metadata only. Never bytes, data URLs, attachment ids or a fetch target:
+ * the transcript renders a themed placeholder from the name/dimensions, not the image itself.
+ */
+export interface HistoryImage {
+  name?: string;
+  mediaType?: string;
+  bytes?: number;
+  width?: number;
+  height?: number;
+}
+
 export interface HistoryMessage {
+  /** Attached images kept as metadata, absent when the row has none. */
+  images?: HistoryImage[];
+  /**
+   * Spec 069 — LOCAL classification of a `tool` row (call vs result), derived from the event type.
+   * Not a wire field, never rendered as text, never used for authorization.
+   */
+  toolKind?: 'call' | 'result';
   /** Monotonic sequence from the host, or null when the row carried none. */
   seq: number | null;
   /** Stable id (host message id, or the clientMsgId for our own optimistic rows). */
@@ -101,7 +120,15 @@ export function coerceHistoryMessage(raw: unknown, fallbackIndex: number): Histo
   // A row with neither text nor role is not a message (empty objects, metadata rows).
   const hasRole = typeof row.role === 'string';
   if (text === '' && !hasRole) return null;
-  return { seq, id, role: coerceRole(row.role), text, at: coerceAt(row) };
+  // Spec 067 reviewer: contract rows carry raw metadata too — apply the SAME display-safe filter.
+  const images = Array.isArray(row.images)
+    ? row.images.map(imageMeta).filter((image): image is HistoryImage => image !== null).slice(0, 8)
+    : [];
+  return {
+    seq, id, role: coerceRole(row.role), text, at: coerceAt(row),
+    ...(images.length > 0 ? { images } : {}),
+    ...(row.toolKind === 'call' || row.toolKind === 'result' ? { toolKind: row.toolKind } : {}),
+  };
 }
 
 // ── DSH session events → history rows ─────────────────────────────────────────────────────────────
@@ -182,6 +209,45 @@ function contentText(blocks: unknown): string {
   return parts.join('\n');
 }
 
+/** Spec 067: only display-safe image metadata; ids/bytes payloads/data URLs are never copied. */
+function imageMeta(value: unknown): HistoryImage | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  const entry = value as Record<string, unknown>;
+  const image: HistoryImage = {};
+  if (typeof entry.name === 'string' && entry.name !== '') image.name = entry.name.slice(0, 200);
+  if (typeof entry.mediaType === 'string' && /^image\/[A-Za-z0-9.+-]{1,40}$/.test(entry.mediaType)) image.mediaType = entry.mediaType;
+  if (typeof entry.bytes === 'number' && Number.isFinite(entry.bytes) && entry.bytes >= 0) image.bytes = entry.bytes;
+  if (typeof entry.width === 'number' && Number.isFinite(entry.width) && entry.width > 0) image.width = entry.width;
+  if (typeof entry.height === 'number' && Number.isFinite(entry.height) && entry.height > 0) image.height = entry.height;
+  return Object.keys(image).length === 0 ? null : image;
+}
+
+/**
+ * Spec 067 — every measured attachment location, in the same order as `contentText`: live
+ * `event.images`, then `data.message.content`, `data.content` and `event.content` blocks. The user
+ * history shape uses `data.content`, so omitting it dropped the visible transcript's images.
+ */
+function imagesOf(event: Record<string, unknown>, message: Record<string, unknown>, data: Record<string, unknown>): HistoryImage[] {
+  const images: HistoryImage[] = [];
+  const add = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) add(item);
+      return;
+    }
+    const meta = imageMeta(value);
+    if (meta !== null && images.length < 8) images.push(meta);
+  };
+  add(event.images);
+  for (const content of [message.content, data.content, event.content]) {
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (block === null || typeof block !== 'object' || Array.isArray(block)) continue;
+      add((block as Record<string, unknown>).attachment);
+    }
+  }
+  return images.slice(0, 8);
+}
+
 /**
  * The `reasoning` blocks of a content array (MEASURED shape: `{type:'reasoning', text}` — the live
  * wire flattens them into `event.reasoning`, the history page keeps them inside
@@ -260,6 +326,27 @@ export function isHostInjectedUserText(text: string): boolean {
   return HOST_INJECTED_MARKERS.some((marker) => flat.includes(marker));
 }
 
+/**
+ * Spec 064 — DSH writes sub-agent briefs and model-change notices as `user/message` events too.
+ * Measured shapes: live wire uses `event.source` + `event.requestId`; history raw uses
+ * `event.data.source.kind` + `event.data.source.rpcId`. Only a real RPC prompt (a `user` source WITH
+ * a request/rpc id) is the owner speaking. Everything else stays a muted system row, with its text
+ * preserved for audit. No source metadata at all keeps the legacy behaviour (owner prompt).
+ */
+function userMessageRole(event: Record<string, unknown>, data: Record<string, unknown>): MessageRole {
+  const historySource = typeof data.source === 'object' && data.source !== null
+    ? (data.source as Record<string, unknown>)
+    : null;
+  const kind = typeof historySource?.kind === 'string' && historySource.kind !== ''
+    ? historySource.kind
+    : (typeof event.source === 'string' && event.source !== '' ? event.source : null);
+  if (kind === null) return 'user';
+  const hasRpcId = (typeof event.requestId === 'string' && event.requestId !== '')
+    || (typeof historySource?.rpcId === 'string' && historySource.rpcId !== '');
+  if (kind !== 'user') return 'system';
+  return hasRpcId ? 'user' : 'system';
+}
+
 export function coerceHistoryEvent(raw: unknown, fallbackIndex = 0): HistoryMessage | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const event = raw as Record<string, unknown>;
@@ -292,6 +379,8 @@ export function coerceHistoryEvent(raw: unknown, fallbackIndex = 0): HistoryMess
 
   let text = '';
   let reasoning = '';
+  let images: HistoryImage[] = [];
+  let toolKind: HistoryMessage['toolKind'];
   if (type === 'user/message') {
     // MEASURED (session-391f5de4, seq 9): a user turn keeps its text in `data.message.content[]`,
     // exactly like the assistant turn — reading only `data.content` produced an empty body and the
@@ -299,6 +388,7 @@ export function coerceHistoryEvent(raw: unknown, fallbackIndex = 0): HistoryMess
     text = typeof event.text === 'string'
       ? event.text
       : contentText(message.content) || contentText(data.content) || contentText(event.content);
+    images = imagesOf(event, message, data);
     // DSH writes its own bookkeeping into the transcript as `user/message` events: the
     // runtime-context block, the skill catalog, the "Time sampled…" line and <system-reminder>
     // fences. They are not the user speaking, so they never become a bubble (MEASURED on
@@ -306,10 +396,14 @@ export function coerceHistoryEvent(raw: unknown, fallbackIndex = 0): HistoryMess
     if (isHostInjectedUserText(text)) return null;
     // Spec 051: harness completion notices are system notes, never owner bubbles. Not a drop.
     if (isSubagentCompletionNotice(text)) role = 'system';
+    // Spec 064: a non-user source, or a `user` source with no RPC id (sub-agent brief), is not
+    // the owner. The text is kept; only the role changes. A real RPC prompt stays a user bubble.
+    if (role === 'user') role = userMessageRole(event, data);
   } else if (type === 'assistant/message') {
     text = typeof event.text === 'string'
       ? event.text
       : contentText(message.content) || contentText(data.content) || contentText(event.content);
+    images = imagesOf(event, message, data);
     // Live wire: `event.reasoning` (buildWireEvent flattens the blocks). History: the blocks are
     // still inside `data.message.content`.
     reasoning = typeof event.reasoning === 'string' && event.reasoning !== ''
@@ -319,6 +413,7 @@ export function coerceHistoryEvent(raw: unknown, fallbackIndex = 0): HistoryMess
     const name = typeof event.name === 'string' ? event.name : (typeof data.name === 'string' ? data.name : '');
     const summary = argumentSummary(event.arguments ?? data.arguments);
     text = summary === '' ? name : `${name} ${summary}`.trim();
+    toolKind = 'call';
   } else if (type === 'tool/result') {
     // MEASURED (packaging, live gateway): the text is in `data.message.content[]` AND flattened into
     // `data.output`; the error flag is `data.message.isError` (the live wire also sends `isError` and
@@ -329,11 +424,17 @@ export function coerceHistoryEvent(raw: unknown, fallbackIndex = 0): HistoryMess
         ? data.preview
         : contentText(message.content) || (typeof data.output === 'string' ? data.output : '') || contentText(data.content));
     if (text === '' && (event.isError === true || message.isError === true || data.isError === true)) text = 'error';
+    toolKind = 'result';
   }
-  if (text === '') return null;
+  // Spec 067: a text-less row that CARRIES IMAGES is a real message, not an empty event.
+  if (text === '' && images.length === 0) return null;
 
   const seq = typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : null;
-  const row: Record<string, unknown> = { seq, role, text };
+  const row: Record<string, unknown> = {
+    seq, role, text,
+    ...(images.length > 0 ? { images } : {}),
+    ...(toolKind === undefined ? {} : { toolKind }),
+  };
   if (reasoning !== '') row.reasoning = reasoning;
   // The live frame keeps `event.seq` on the *frame*; callers pass the flattened event, so the seq
   // arrives there. `at` is `time` (live) or `createdAt` (rows); both are epoch ms.

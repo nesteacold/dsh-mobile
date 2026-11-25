@@ -169,6 +169,8 @@ export type MessageKey =
   | 'pair.otpPin'
   | 'pair.otpPinPlaceholder'
   | 'pair.error.addressPinRequired'
+  // Spec 063 — web-only preflight failure; no socket and no OTP spent.
+  | 'pair.error.webOffline'
   // Spec 031 §8: the browser shows its current origin as read-only text, and refuses the code flow
   // outright on a host that is not the gateway's origin.
   | 'pair.webAddressLabel'
@@ -307,6 +309,14 @@ export type MessageKey =
   | 'session.role.system'
   | 'session.role.other'
   | 'session.share'
+  | 'session.imageAttachment'
+  | 'session.queuedTitle'
+  | 'session.queuedSteering'
+  | 'session.queuedContext'
+  | 'session.toolResult'
+  | 'session.toolGrep'
+  | 'session.toolRead'
+  | 'session.toolBash'
   | 'session.expandTable'
   | 'session.reply'
   | 'session.scrollBottom'
@@ -387,6 +397,7 @@ export type MessageKey =
   | 'question.submit'
   | 'question.skip'
   | 'question.sent'
+  | 'question.counter'
   | 'question.notice'
   | 'question.resolved'
   // banners / notifications
@@ -628,6 +639,7 @@ const en = {
   'pair.otpPin': 'Computer certificate fingerprint',
   'pair.otpPinPlaceholder': '64 hexadecimal characters from the pairing link',
   'pair.error.addressPinRequired': 'This code needs the computer address and its certificate fingerprint from the pairing link. Scan that QR or paste its full link.',
+  'pair.error.webOffline': 'This browser cannot reach the Tailnet address right now. Keep Tailscale connected, reopen this app from the HTTPS address, then request a new code.',
   // Spec 031 §8: what the PWA dials is whatever page it was opened from — the owner must see it, and
   // cannot type over it (a typed address used to be ignored, which read as a bug).
   'pair.webAddressLabel': 'This page connects through its own address',
@@ -752,6 +764,14 @@ const en = {
   'session.role.system': 'System',
   'session.role.other': 'Activity',
   'session.share': 'Share',
+  'session.imageAttachment': 'Attached image',
+  'session.queuedTitle': 'Waiting on the computer',
+  'session.queuedSteering': 'Steering',
+  'session.queuedContext': 'Context',
+  'session.toolResult': 'Result',
+  'session.toolGrep': 'Grep',
+  'session.toolRead': 'Read',
+  'session.toolBash': 'Bash',
   'session.expandTable': 'Expand table',
   'session.reply': 'Reply',
   'session.scrollBottom': 'Jump to latest',
@@ -826,6 +846,7 @@ const en = {
   'question.submit': 'Submit',
   'question.skip': 'Skip',
   'question.sent': 'Answer sent',
+  'question.counter': '{index} of {total}',
   'question.notice': 'The question was not accepted. Try again.',
   'question.resolved': 'Answered on another device.',
   'banner.reconnecting': 'Reconnecting…',
@@ -1045,6 +1066,7 @@ const vi = {
   'pair.otpPin': 'Vân tay chứng chỉ của máy tính',
   'pair.otpPinPlaceholder': '64 ký tự hex từ liên kết ghép đôi',
   'pair.error.addressPinRequired': 'Mã này cần địa chỉ máy tính và vân tay chứng chỉ từ liên kết ghép đôi. Hãy quét mã QR đó hoặc dán toàn bộ liên kết.',
+  'pair.error.webOffline': 'Trình duyệt này chưa kết nối được địa chỉ Tailnet. Hãy giữ Tailscale kết nối, mở lại ứng dụng từ địa chỉ HTTPS, rồi yêu cầu mã mới.',
   'pair.webAddressLabel': 'Trang này kết nối qua chính địa chỉ của nó',
   'pair.webOrigin': 'Trang hiện tại: {origin}',
   'pair.webOriginFixed': 'Gateway được truy cập tại {url} — địa chỉ này cố định theo trang bạn mở, nên không có gì để nhập ở đây.',
@@ -1166,6 +1188,14 @@ const vi = {
   'session.role.system': 'Hệ thống',
   'session.role.other': 'Hoạt động',
   'session.share': 'Chia sẻ',
+  'session.imageAttachment': 'Ảnh đính kèm',
+  'session.queuedTitle': 'Đang chờ',
+  'session.queuedSteering': 'Điều hướng',
+  'session.queuedContext': 'Ngữ cảnh',
+  'session.toolResult': 'Kết quả',
+  'session.toolGrep': 'Tìm kiếm',
+  'session.toolRead': 'Đọc',
+  'session.toolBash': 'Lệnh',
   'session.expandTable': 'Xem bảng toàn màn hình',
   'session.reply': 'Trả lời',
   'session.scrollBottom': 'Xuống tin mới nhất',
@@ -1238,6 +1268,7 @@ const vi = {
   'question.submit': 'Gửi',
   'question.skip': 'Bỏ qua',
   'question.sent': 'Đã gửi câu trả lời',
+  'question.counter': '{index} / {total}',
   'question.notice': 'Câu trả lời chưa được chấp nhận. Hãy thử lại.',
   'question.resolved': 'Đã trả lời trên thiết bị khác.',
   'banner.reconnecting': 'Đang kết nối lại…',

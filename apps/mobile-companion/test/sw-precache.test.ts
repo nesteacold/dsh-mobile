@@ -61,7 +61,7 @@ describe('service worker precache list', () => {
 
   it('the worker reads that list at install and bumps the cache name when the strategy changes', () => {
     assert.match(SW, /fetch\('\/precache\.json'/, 'install must read the build-generated list');
-    assert.match(SW, /const CACHE = 'dsh-shell-v6'/, 'spec 043 added the stamped WASM shell asset => cache name bumped so old PWAs drop the stale decoder');
+    assert.match(SW, /const CACHE = 'dsh-shell-v8'/, 'spec 063 bumps the cache for the origin preflight');
     // Never-cache stays in force at install, not only in the fetch handler.
     assert.match(SW, /NEVER_CACHE\.some\(\(prefix\) => path\.startsWith\(prefix\)\)\) continue/);
   });

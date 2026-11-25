@@ -57,6 +57,7 @@ import {
   type ListenerFailureInfo,
   type PairedHost,
   type PairingPayload,
+  type QueuedPromptView,
   type ReconnectSnapshot,
   type SessionSummary,
   type UpdateRequired,
@@ -311,7 +312,7 @@ export function parseModelItems(answer: Record<string, unknown>): Array<{ id: st
 }
 
 /** The session's current selection, when the per-session `models` reply reports one. */
-export function parseCurrentModel(answer: Record<string, unknown>): { id: string; label?: string; reasoningEffort?: string } | null {
+export function parseCurrentModel(answer: Record<string, unknown>): { id: string; label?: string; reasoningEffort?: string; provider?: string } | null {
   const raw = answer.current;
   if (typeof raw !== 'object' || raw === null) return null;
   const row = raw as Record<string, unknown>;
@@ -325,6 +326,7 @@ export function parseCurrentModel(answer: Record<string, unknown>): { id: string
     id,
     ...(typeof row.label === 'string' && row.label !== '' ? { label: row.label } : {}),
     ...(typeof row.reasoningEffort === 'string' && row.reasoningEffort !== '' ? { reasoningEffort: row.reasoningEffort } : {}),
+    ...(typeof row.provider === 'string' && row.provider !== '' ? { provider: row.provider } : {}),
   };
 }
 
@@ -437,6 +439,8 @@ export interface AppStateSnapshot {
   historyError: string | null;
   /** Outbox snapshots of the open session (queued/sent/failed prompts). */
   outgoing: Array<{ clientMsgId: string; text: string; status: string; lastError?: string }>;
+  /** Spec 068: display-safe Host queue for the OPEN session only; never other sessions. */
+  queued: QueuedPromptView[];
   remoteControlOff: boolean;
   updateRequired: UpdateRequired | null;
   /** Reconnect-loop state (null when no retry loop runs, e.g. while locked). */
@@ -484,7 +488,7 @@ export interface AppStateSnapshot {
   /** Spec 011 — the model catalog for the composer's model row. */
   models: Array<{ id: string; label: string; provider?: string }>;
   /** The session's current model selection, or null when the host has not reported one. */
-  currentModel: { id: string; label?: string; reasoningEffort?: string } | null;
+  currentModel: { id: string; label?: string; reasoningEffort?: string; provider?: string } | null;
   /**
    * Load state of {@link models}. `error` carries the wire's own code in {@link modelsError} (for
    * example a `sessions:author` refusal), so the composer can explain an absent model pill instead
@@ -731,6 +735,9 @@ export function createInstallScopedClientMsgId(readInstallId: () => string | nul
 
 const APP_STATE_TRACKED: AppStateStatus[] = ['background', 'inactive'];
 
+/** Spec 073: maximum per-session model entries retained on one connection. */
+const MAX_SESSION_MODELS = 200;
+
 /**
  * How many sessions' projections are kept (spec 018 item 5). One panel is a handful of rows, so this
  * is generous for a phone yet bounded: the least recently named session leaves first.
@@ -823,6 +830,21 @@ export class AppController {
    * A field (not a `drainOutbox` parameter) keeps that method's no-arg shape pinned by the suite.
    */
   private readonly promptAckWaiters = new Map<string, (acked: boolean) => void>();
+  /** Spec 067: last LOCAL successful `sent` ack time; no new wire frame or persisted state. */
+  private lastPromptAckAtValue: number | null = null;
+  /** Spec 068: Host-reported queues, keyed by session; only the open one reaches the screen. */
+  private readonly sessionQueues = new Map<string, QueuedPromptView[]>();
+  /**
+   * Spec 073 — the confirmed model per session, and the request token that may still write it.
+   * Both maps are bounded TOGETHER: eviction drops the entry from both, so a pending reply whose
+   * session was evicted sees `undefined` (never a reused token) and is discarded.
+   */
+  private readonly sessionModels = new Map<string, { id: string; label?: string; reasoningEffort?: string; provider?: string }>();
+  private readonly sessionModelTokens = new Map<string, number>();
+  /** Strictly monotonic request token; never reset, so an evicted/absent entry cannot revalidate. */
+  private nextModelToken = 0;
+  /** The newest catalog request; only its reply may write the shared catalog fields. */
+  private latestCatalogToken = 0;
   private readonly outgoing = new Outbox({
     send: async (frame) => {
       const client = this.client;
@@ -863,7 +885,7 @@ export class AppController {
     workspacesError: null as string | null,
     workspaces: [] as Array<{ id: string; name?: string; path?: string }>,
     models: [] as Array<{ id: string; label: string; provider?: string }>,
-    currentModel: null as { id: string; label?: string; reasoningEffort?: string } | null,
+    currentModel: null as { id: string; label?: string; reasoningEffort?: string; provider?: string } | null,
     /**
      * Spec 011 — the model catalog's own load state. Without it a refused/unavailable catalog looked
      * exactly like "this Host has no models": an empty pill area and no explanation, which is the
@@ -2177,6 +2199,10 @@ export class AppController {
   async forget(): Promise<void> {
     // Spec 011: the workspaces/model of a computer we just forgot must not survive the forget.
     this.clearAuthoring();
+    // Spec 073: a forgotten host's per-session model must never survive into a re-pair.
+    this.forgetSessionModels();
+    // Spec 068: a forgotten host's queue must never survive into a re-pair.
+    this.sessionQueues.clear();
     const host = this.host;
     /** A pairing still in flight may already have persisted its one-time token (M5/M9). */
     const attempt = this.pairingAttempt;
@@ -2287,6 +2313,9 @@ export class AppController {
     this.panelsSessionId = sessionId;
     this.panelsPanel = this.panels.get(sessionId) ?? EMPTY_SESSION_PANEL;
     this.syncOpenApprovals();
+    // Spec 071: a question that arrived for this session BEFORE it was opened is already in the
+    // store (replay/other-session case). Refresh the snapshot from the same single mapping.
+    this.syncOpenQuestions();
     this.history.clear();
     this.historyLoaded = false;
     this.historyLoad = { loading: false, error: null };
@@ -2297,6 +2326,8 @@ export class AppController {
   closeSession(): void {
     const open = this.openSessionId;
     this.openSessionId = null;
+    // Spec 073: the singleton model is cleared with the session, so no later read shows it.
+    this.authoring.currentModel = null;
     this.panelsSessionId = null;
     this.panelsPanel = EMPTY_SESSION_PANEL;
     this.openApprovals = [];
@@ -2528,7 +2559,13 @@ export class AppController {
     const resolve = this.promptAckWaiters.get(clientMsgId);
     if (resolve === undefined) return;
     this.promptAckWaiters.delete(clientMsgId);
+    if (acked) this.lastPromptAckAtValue = Date.now();
     resolve(acked);
+  }
+
+  /** Spec 067: the last successful prompt ack, for a bounded local processing acknowledgement. */
+  lastPromptAckAt(): number | null {
+    return this.lastPromptAckAtValue;
   }
 
   async retryPrompt(clientMsgId: string): Promise<void> {
@@ -2759,6 +2796,9 @@ export class AppController {
     this.passkeySteps.invalidate();
     // Question cards belong to this socket; a reconnect gets its own backlog push.
     this.questions.clear();
+    // Spec 068: a queue belongs to the connection that reported it; a new socket gets a baseline.
+    this.sessionQueues.clear();
+    this.forgetSessionModels();
     this.processingClock.clear();
     this.openQuestions = [];
     // Projections belong to the connection that projected them: the next one sends its own baseline
@@ -3088,6 +3128,18 @@ export class AppController {
     });
     client.on('projection', (frame) => {
       if (current()) this.onProjection(frame);
+    });
+    client.on('queue', (frame) => {
+      if (!current()) return;
+      // Spec 068 reviewer: ONE transactional baseline replaces the whole map; a per-change frame
+      // replaces just its own session. An empty baseline is still a push, so it wipes stale queues.
+      if (frame.baseline === true) {
+        this.sessionQueues.clear();
+        for (const [sessionId, items] of Object.entries(frame.queues)) this.sessionQueues.set(sessionId, items);
+      } else {
+        this.sessionQueues.set(frame.sessionId, frame.items);
+      }
+      this.bump();
     });
     return client;
   }
@@ -3494,6 +3546,30 @@ export class AppController {
 
   private onEvent(frame: Record<string, unknown>): void {
     const sessionId = typeof frame.sessionId === 'string' ? frame.sessionId : null;
+    const event = frame.event as Record<string, unknown> | undefined;
+    // Spec 073: fold the live model selection for its OWN session only; the open composer repaints.
+    if (event !== undefined && event !== null && event.type === 'model/selection' && sessionId !== null) {
+      if (sessionId.trim() === '') return;
+      const body = typeof event.payload === 'object' && event.payload !== null
+        ? event.payload as Record<string, unknown>
+        : event;
+      const data = typeof body.data === 'object' && body.data !== null
+        ? body.data as Record<string, unknown>
+        : body;
+      const id = typeof data.model === 'string' && data.model !== ''
+        ? data.model
+        : typeof data.id === 'string' && data.id !== ''
+          ? data.id
+          : '';
+      if (id !== '') {
+        const provider = typeof data.provider === 'string' && data.provider !== '' ? data.provider : undefined;
+        const reasoningEffort = typeof data.reasoningEffort === 'string' && data.reasoningEffort !== '' ? data.reasoningEffort : undefined;
+        const label = this.modelLabel(this.authoring.models, id, provider);
+        const token = ++this.nextModelToken;
+        this.writeSessionModel(sessionId, token, { id, ...(label === undefined ? {} : { label }), ...(provider === undefined ? {} : { provider }), ...(reasoningEffort === undefined ? {} : { reasoningEffort }) });
+      }
+      return;
+    }
     const payload = frame.event as Record<string, unknown> | undefined;
     if (payload === undefined) return;
     // Spec 011 parity: `session-status` / `session-created` carry the workspace binding (and may run
@@ -4244,25 +4320,57 @@ export class AppController {
       // lets the composer stay silent instead of claiming the Host has no models.
       return;
     }
+    // Spec 073: capture the connection and issue tokens BEFORE awaiting. A newer catalog request
+    // owns the shared catalog; a newer per-session request owns that session; a new connection owns
+    // everything. Tokens are never reused, so an evicted session's late reply cannot pass the check.
+    const client = this.client;
+    const catalogToken = ++this.nextModelToken;
+    this.latestCatalogToken = catalogToken;
+    const session = typeof sessionId === 'string' && sessionId.trim() !== '' ? sessionId : null;
+    const readToken = session === null ? null : ++this.nextModelToken;
+    if (session !== null && readToken !== null) this.writeSessionModelToken(session, readToken);
     this.authoring.modelsState = 'loading';
     this.authoring.modelsError = null;
     this.bump();
     try {
-      const answer = await this.client.request('models', sessionId === undefined ? {} : { sessionId });
+      const answer = await client.request('models', session === null ? {} : { sessionId: session });
+      if (this.client !== client) return;
       const models = parseModelItems(answer);
-      this.authoring.models = models;
+      const catalogCurrent = catalogToken === this.latestCatalogToken;
+      const sessionCurrent = session !== null
+        && readToken !== null
+        && this.sessionModelTokens.get(session) === readToken;
+      if (!catalogCurrent && !sessionCurrent) return;
       const current = parseCurrentModel(answer);
-      if (current !== null) {
-        // `current` is `{ provider, model, reasoningEffort? }` with no human label
-        // (dsh-host-adapter.mjs:364-376), so the label comes from the catalog entry with that id.
-        const match = models.find((model) => model.id === current.id);
-        this.authoring.currentModel = {
-          ...current,
-          ...(current.label === undefined && match !== undefined ? { label: match.label } : {}),
-        };
+      // Shared catalog: ONLY the newest catalog request may write it. A superseded per-session
+      // reply can still be valid for ITS session, so it must not be blocked by this gate.
+      if (catalogCurrent) {
+        this.authoring.models = models;
+        if (session === null && current !== null) {
+          // `current` is `{ provider, model, reasoningEffort? }` with no human label, so it comes from the catalog.
+          const label = current.label ?? this.modelLabel(models, current.id, current.provider);
+          this.authoring.currentModel = { ...current, ...(label === undefined ? {} : { label }) };
+        }
+        this.authoring.modelsState = 'ready';
       }
-      this.authoring.modelsState = 'ready';
+      // Per-session model: independently gated on THIS session's token, so a live `model/selection`
+      // that superseded the read is never overwritten/deleted, and a read superseded only as the
+      // catalog still lands for its own session.
+      if (sessionCurrent && session !== null && readToken !== null) {
+        if (current !== null) {
+          const label = current.label ?? this.modelLabel(models, current.id, current.provider);
+          this.writeSessionModel(session, readToken, { ...current, ...(label === undefined ? {} : { label }) });
+        } else {
+          // Spec 073: a per-session reply with no `current` CLEARS the stale model for that session.
+          this.sessionModels.delete(session);
+        }
+        if (this.openSessionId === session || (this.openSessionId === null && catalogCurrent)) {
+          this.authoring.currentModel = this.sessionModels.get(session) ?? null;
+        }
+      }
     } catch (error) {
+      // Spec 073: a reply from a replaced connection OR a superseded catalog request is not an answer.
+      if (this.client !== client || catalogToken !== this.latestCatalogToken) return;
       // Keep the wire's own code: a `sessions:author` refusal must be explainable as such, not shown
       // as an empty catalog. The composer turns this into one honest line.
       this.authoring.models = [];
@@ -4286,13 +4394,22 @@ export class AppController {
     modelId: string;
     provider?: string;
     reasoningEffort?: string;
-  }): Promise<AuthoringResult<{ id: string; label?: string; reasoningEffort?: string }>> {
+  }): Promise<AuthoringResult<{ id: string; label?: string; reasoningEffort?: string; provider?: string }>> {
     if (this.client?.state !== 'ready') return { ok: false, code: 'client/bad-state' };
-    const known = this.authoring.models.find((model) => model.id === input.modelId);
+    if (typeof input.sessionId !== 'string' || input.sessionId.trim() === '') return { ok: false, code: 'client/bad-state' };
+    const client = this.client;
+    // Spec 073: a selection takes its token BEFORE awaiting; a live event or another selection that
+    // lands later owns the session, so this receipt must not overwrite newer state.
+    const selectToken = ++this.nextModelToken;
+    const known = this.authoring.models.find((model) => model.id === input.modelId && (input.provider === undefined || model.provider === input.provider))
+      ?? this.authoring.models.find((model) => model.id === input.modelId);
     const provider = input.provider ?? known?.provider;
     if (provider === undefined || provider === '') return { ok: false, code: 'client/model-provider-unknown' };
+    // Spec 073: REGISTER the token before the await. An unregistered token compares unequal with
+    // itself in the map and made every uncontested selection fail as `model-not-applied`.
+    this.writeSessionModelToken(input.sessionId, selectToken);
     try {
-      const answer = await this.client.request('select-model', {
+      const answer = await client.request('select-model', {
         sessionId: input.sessionId,
         provider,
         model: input.modelId,
@@ -4302,12 +4419,21 @@ export class AppController {
         // Accepted per the wire, but not the selection we asked for: keep the old value.
         return { ok: false, code: 'client/model-not-applied' };
       }
-      const applied: { id: string; label?: string; reasoningEffort?: string } = {
+      const applied: { id: string; label?: string; reasoningEffort?: string; provider?: string } = {
         id: input.modelId,
+        provider,
         ...(known === undefined ? {} : { label: known.label }),
         ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }),
       };
-      this.authoring.currentModel = applied;
+      // Spec 073: only the NEWEST request for this session (on the same connection) may apply.
+      if (this.client !== client) return { ok: false, code: 'client/model-not-applied' };
+      if (this.sessionModelTokens.get(input.sessionId) !== selectToken) {
+        return { ok: false, code: 'client/model-not-applied' };
+      }
+      this.writeSessionModel(input.sessionId, selectToken, applied);
+      if (this.openSessionId === null || this.openSessionId === input.sessionId) {
+        this.authoring.currentModel = applied;
+      }
       this.bump();
       return { ok: true, value: applied };
     } catch (error) {
@@ -4330,6 +4456,102 @@ export class AppController {
       modelsState: 'idle',
       modelsError: null,
     };
+    this.sessionModels.clear();
+    this.sessionModelTokens.clear();
+    // Spec 073: a cleared connection also invalidates every in-flight catalog request.
+    this.latestCatalogToken = ++this.nextModelToken;
+  }
+
+  /**
+   * Spec 073: bound BOTH per-session maps together. Refreshing the token map's insertion order keeps
+   * the most recently issued token newest, and eviction removes the entry from both maps so a late
+   * reply for an evicted session can never revalidate.
+   */
+  private evictSessionModels(): void {
+    // Invariant: no cached model may exist whose key is absent from the token map. Prune those
+    // orphans first (the open session is never orphaned), then evict ONE victim from the TOKEN map's
+    // oldest end and delete it from BOTH maps, so the two maps are always key-consistent.
+    for (const key of [...this.sessionModels.keys()]) {
+      if (key !== this.openSessionId && !this.sessionModelTokens.has(key)) this.sessionModels.delete(key);
+    }
+    while (this.sessionModelTokens.size > MAX_SESSION_MODELS || this.sessionModels.size > MAX_SESSION_MODELS) {
+      const first = this.sessionModelTokens.keys().next();
+      if (first.done === true) {
+        this.sessionModels.clear();
+        return;
+      }
+      const victim = first.value === this.openSessionId
+        ? null
+        : first.value;
+      if (victim === null) {
+        // The oldest token belongs to the open session: move it to the tail of both maps and retry.
+        const token = this.sessionModelTokens.get(first.value);
+        this.sessionModelTokens.delete(first.value);
+        if (token !== undefined) this.sessionModelTokens.set(first.value, token);
+        const model = this.sessionModels.get(first.value);
+        if (model !== undefined) {
+          this.sessionModels.delete(first.value);
+          this.sessionModels.set(first.value, model);
+        }
+        if (this.sessionModelTokens.size <= 1) break;
+        continue;
+      }
+      this.sessionModelTokens.delete(victim);
+      this.sessionModels.delete(victim);
+    }
+  }
+
+  /** Issue a token for one session and bound both maps together. */
+  private writeSessionModelToken(sessionId: string, token: number): void {
+    // Map.set on an existing key keeps its OLD insertion position; delete first to refresh it.
+    this.sessionModelTokens.delete(sessionId);
+    this.sessionModelTokens.set(sessionId, token);
+    this.evictSessionModels();
+  }
+
+  /** Store a confirmed model under its session; the caller already won the token race. */
+  private writeSessionModel(sessionId: string, token: number, model: { id: string; label?: string; reasoningEffort?: string; provider?: string }): void {
+    // Refresh the token map's insertion order first, then write BOTH maps under one bound: a model
+    // entry can never exist without its token (or survive an eviction that dropped the token).
+    this.sessionModelTokens.delete(sessionId);
+    this.sessionModelTokens.set(sessionId, token);
+    this.sessionModels.delete(sessionId);
+    this.sessionModels.set(sessionId, model);
+    this.evictSessionModels();
+    if (sessionId === this.openSessionId) this.bump();
+  }
+
+  /** Spec 073: label for a provider+id pair, provider-aware first, then id-only. */
+  private modelLabel(models: readonly { id: string; label: string; provider?: string }[], id: string, provider?: string): string | undefined {
+    return models.find((model) => model.id === id && provider !== undefined && model.provider === provider)?.label
+      ?? models.find((model) => model.id === id)?.label;
+  }
+
+  /** Spec 073: clear the connection-scoped model maps without touching the catalog itself. */
+  private forgetSessionModels(): void {
+    this.sessionModels.clear();
+    this.sessionModelTokens.clear();
+    // Spec 073: invalidate in-flight catalog replies on a new/cleared connection.
+    this.latestCatalogToken = ++this.nextModelToken;
+  }
+
+  /** Spec 068: only the open session's queue, with our own outbox prompts removed. */
+  private queuedPromptsForOpenSession(): QueuedPromptView[] {
+    const open = this.openSessionId;
+    if (open === null) return [];
+    const local = this.outgoing.promptsFor(open).filter((item) => item.status !== 'acked');
+    const byRpc = new Set(local.map((item) => item.clientMsgId));
+    const byText = new Map<string, number>();
+    for (const item of local) byText.set(item.text, (byText.get(item.text) ?? 0) + 1);
+    return (this.sessionQueues.get(open) ?? []).filter((item) => {
+      if (item.rpcId !== undefined && byRpc.has(item.rpcId)) return false;
+      const seen = byText.get(item.text) ?? 0;
+      if (seen > 0) {
+        byText.set(item.text, seen - 1);
+        return false;
+      }
+      return true;
+    }).slice(0, 20);
   }
 
   snapshot(): AppStateSnapshot {
@@ -4373,6 +4595,8 @@ export class AppController {
           status: item.status,
           ...(item.lastError === undefined ? {} : { lastError: item.lastError }),
         })),
+      // Spec 068: only this session's Host queue, deduped against our own outbox bubble.
+      queued: this.queuedPromptsForOpenSession(),
       remoteControlOff: this.remoteControlOff,
       updateRequired: this.updateRequired,
       // NOTE: this is the retry LOOP's own state, not a boolean "reconnecting". `state === 'live'` is
@@ -4411,7 +4635,9 @@ export class AppController {
       workspacesState: this.client?.state === 'ready' ? this.authoring.workspacesState : 'idle',
       workspacesError: this.client?.state === 'ready' ? this.authoring.workspacesError : null,
       models: this.client?.state === 'ready' ? this.authoring.models : [],
-      currentModel: this.client?.state === 'ready' ? this.authoring.currentModel : null,
+      currentModel: this.client?.state === 'ready'
+        ? (this.openSessionId === null ? this.authoring.currentModel : this.sessionModels.get(this.openSessionId) ?? null)
+        : null,
       modelsState: this.client?.state === 'ready' ? this.authoring.modelsState : 'idle',
       modelsError: this.client?.state === 'ready' ? this.authoring.modelsError : null,
       openSessionPanel:

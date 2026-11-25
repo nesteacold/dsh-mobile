@@ -483,6 +483,8 @@ describe('AppController connection lifecycle (M5 / M6)', () => {
         historyLoading: false,
         historyError: null,
         outgoing: [],
+        // Spec 068: no Host queue on a refused control connection.
+        queued: [],
         remoteControlOff: false,
         updateRequired: null,
         reconnect: { state: 'stopped', attempt: 0, lastDelayMs: null },

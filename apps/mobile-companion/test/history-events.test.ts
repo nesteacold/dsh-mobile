@@ -32,7 +32,8 @@ describe('history events: live wire shapes (buildWireEvent)', () => {
 
   it('maps a user message to role user', () => {
     // lib/index.mjs:423-438
-    const row = coerceHistoryEvent({ type: 'user/message', text: 'Tất cả Readme phải cùng nội dung', source: 'user' });
+    // Spec 064: a real owner prompt carries requestId; without it a `user` source is a sub-agent brief.
+    const row = coerceHistoryEvent({ type: 'user/message', text: 'Tất cả Readme phải cùng nội dung', source: 'user', requestId: 'req-1' });
     assert.equal(row?.role, 'user');
     assert.equal(row?.text, 'Tất cả Readme phải cùng nội dung');
   });
@@ -73,7 +74,7 @@ describe('history events: raw session events (history page)', () => {
   it('reads user text out of data.content and tolerates a single text block', () => {
     const row = coerceHistoryEvent({
       type: 'user/message', seq: 2, time: 2,
-      data: { content: [{ type: 'text', text: 'Please refactor the TLS listener' }], source: { kind: 'user' } },
+      data: { content: [{ type: 'text', text: 'Please refactor the TLS listener' }], source: { kind: 'user', rpcId: 'rpc-1' } },
     });
     assert.equal(row?.role, 'user');
     assert.equal(row?.text, 'Please refactor the TLS listener');

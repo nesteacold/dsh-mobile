@@ -16,7 +16,7 @@
 // v6 (spec 043): adds the exact, version+hash-stamped ZXing WASM asset to the shell allowlist.
 // Bumping the name makes `activate` delete the v5 cache, so an upgraded PWA cannot keep a decoder
 // built for a different binary; the old worker's precache is dropped in the same pass.
-const CACHE = 'dsh-shell-v6';
+const CACHE = 'dsh-shell-v8';
 
 /** The one self-hosted decoder binary. An EXACT path only: no wildcard suffix, no API prefix. */
 const QR_WASM_PATH = '/zxing_reader-3.1.6-5003fb4b.wasm';

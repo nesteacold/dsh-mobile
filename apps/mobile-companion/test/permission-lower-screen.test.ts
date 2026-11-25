@@ -26,20 +26,17 @@ const component = readFileSync(COMPONENT, 'utf8');
 
 const count = (needle: string): number => source.split(needle).length - 1;
 
-describe('permission chip (spec 019)', () => {
-  it('is drawn from chipView and hidden when it returns null', () => {
-    assert.match(source, /import \{ canLowerPermission, chipView, optionRows \} from '..\/..\/src\/ui\/permission-lower'/);
-    assert.match(source, /const permissionChip = chipView\(\{/);
-    // The gateway's `sessions` reply carries no `permissions` for a device (its per-row filter drops
-    // it), so the chip can only come from the screen's own `permission-options` read: a preset read
-    // off the row in `chipView` would leave the chip hidden forever.
-    assert.equal(source.includes('permissionPreset'), false, 'the chip never reads a preset off the session row');
-    assert.match(source, /preset: permissionView !== null && permissionView\.state === 'ready' \? permissionView\.value\.currentValue : null/);
+describe('permission control (spec 057: shield only)', () => {
+  it('has no header chip on any platform; the shield is the single control', () => {
+    assert.match(source, /import \{ canLowerPermission, optionRows \} from '..\/..\/src\/ui\/permission-lower'/);
+    assert.match(source, /import \{ PermissionSheetBody \} from '..\/..\/src\/ui\/components\/permission-lower'/);
+    assert.equal(/chipView\(/.test(source), false, 'no projected chip view');
+    assert.equal(source.includes('PermissionChip'), false, 'no second permission control');
+    assert.equal(source.includes('testID="session-permission-chip"'), false);
     assert.match(source, /if \(!canLowerPermission\(snapshot\.capabilities\)\) return;\s*void loadPermissionOptions\(\)/);
-    assert.match(source, /{permissionChip === null \? null : \(/);
-    assert.equal(count('<PermissionChip'), 1);
-    // The hook lives in the component and is what `e2e/check-flows.mjs` resolves.
-    assert.equal(component.split('testID="permission-chip"').length - 1, 1, 'the chip keeps its static hook');
+    assert.match(source, /testID="session-permission-picker"/, 'shield survives');
+    // The sheet keeps its static hook for `e2e/check-flows.mjs`.
+    assert.equal(component.split('testID="permission-chip"').length - 1, 1, 'sheet hook intact');
   });
 });
 
@@ -66,10 +63,14 @@ describe('permission sheet (spec 019)', () => {
   it('releases the rows lock when the Alert is dismissed without a button', () => {
     // Backdrop tap and Android back reach neither button: only `options.onDismiss` reports them, and
     // without it `permissionBusy` stays true for the whole visit.
-    assert.match(source, /cancelable: true,[\s/]*(?:[^/\n]*\/\/[\s\S]*?)?\s*onDismiss: \(\) => setPermissionBusy\(false\)/);
-    assert.match(source, /style: 'cancel', onPress: \(\) => setPermissionBusy\(false\)/);
-    // The write clears it in its `finally`, so the lock spans tap → confirm → receipt.
-    assert.match(source, /finally \{\s*setPermissionBusy\(false\)/);
+    // Spec 073: onDismiss cancels the one-shot confirmation token, which releases the rows and
+    // invalidates any retained native Alert callback — stronger than merely clearing busy.
+    assert.match(source, /cancelable: true,/);
+    assert.match(source, /onDismiss: cancelPendingPermission,/);
+    assert.match(source, /const cancelPendingPermission = useCallback\(\(\) => \{[\s\S]{0,240}?invalidatePermissionConfirmation\(\);[\s\S]{0,240}?if \(!permissionWritingRef\.current\) setPermissionBusy\(false\)/);
+    assert.match(source, /style: 'cancel', onPress: cancelPendingPermission \}/);
+    // Spec 073: the shared write clears it in its `finally` (the web panel unlocks through it too).
+    assert.match(source, /finally \{\s*if \(stillCurrent\(\)\) \{[\s\S]{0,240}?setPermissionBusy\(false\)/);
   });
 
   it('renders a receipt from fixed copy only', () => {
@@ -91,7 +92,6 @@ describe('permission sheet (spec 019)', () => {
   it('every sentence the screen can show exists in BOTH locales', () => {
     for (const locale of ['en', 'vi'] as const) {
       for (const key of [
-        'session.permissionChip',
         'session.permissionTitle',
         'session.permissionCurrent',
         'session.permissionEmpty',

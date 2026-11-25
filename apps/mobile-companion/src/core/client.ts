@@ -106,6 +106,71 @@ export type ClientState =
   | 'gateway-disabled'
   | 'reauth-required';
 
+/** Spec 068 — display-safe decoded queue item; no content blocks, bytes or attachment ids. */
+export interface QueuedPromptView {
+  id: string;
+  placement: 'queued' | 'steering' | 'context';
+  rpcId?: string;
+  text: string;
+  hasQuote: boolean;
+}
+/** A baseline is ONE transactional push for the whole map (including the empty case); a change is per session. */
+export type SessionQueuePush =
+  | { sessionId: string; items: QueuedPromptView[]; baseline?: false }
+  | { baseline: true; queues: Record<string, QueuedPromptView[]> };
+
+const QUEUE_PLACEMENTS = new Set(['queued', 'steering', 'context']);
+
+function decodeQueueItem(value: unknown): QueuedPromptView | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  const item = value as Record<string, unknown>;
+  if (typeof item.id !== 'string' || item.id === '' || !QUEUE_PLACEMENTS.has(String(item.placement))) return null;
+  const message = item.message !== null && typeof item.message === 'object' && !Array.isArray(item.message)
+    ? item.message as Record<string, unknown>
+    : {};
+  const parts = Array.isArray(message.textParts)
+    ? message.textParts.filter((part): part is string => typeof part === 'string')
+    : [];
+  let text = parts.join('\n');
+  let hasQuote = parts.some((part) => /^\s*>/.test(part));
+  if (text === '' && Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (block === null || typeof block !== 'object' || Array.isArray(block)) continue;
+      const entry = block as Record<string, unknown>;
+      if (entry.type === 'text' && typeof entry.text === 'string') text += `${text === '' ? '' : '\n'}${entry.text}`;
+    }
+    hasQuote = /^\s*>/m.test(text);
+  }
+  return {
+    id: item.id.slice(0, 200),
+    placement: item.placement as QueuedPromptView['placement'],
+    ...(typeof item.rpcId === 'string' && item.rpcId !== '' ? { rpcId: item.rpcId.slice(0, 200) } : {}),
+    text: text.slice(0, 2_000),
+    hasQuote,
+  };
+}
+
+/** Spec 068: ADDITIVE frames. Malformed input is ignored, never thrown. */
+export function decodeSessionQueueFrame(frame: Record<string, unknown>): SessionQueuePush[] {
+  const decodeList = (value: unknown): QueuedPromptView[] => (Array.isArray(value)
+    ? value.map(decodeQueueItem).filter((item): item is QueuedPromptView => item !== null).slice(0, 20)
+    : []);
+  if (frame.kind === 'session-queues') {
+    const queues = frame.queues;
+    if (queues === null || typeof queues !== 'object' || Array.isArray(queues)) return [];
+    const decoded: Record<string, QueuedPromptView[]> = {};
+    for (const [sessionId, items] of Object.entries(queues as Record<string, unknown>)) {
+      if (sessionId !== '') decoded[sessionId] = decodeList(items);
+    }
+    return [{ baseline: true, queues: decoded }];
+  }
+  if (frame.kind === 'session-queue') {
+    if (typeof frame.sessionId !== 'string' || frame.sessionId === '') return [];
+    return [{ sessionId: frame.sessionId, items: decodeList(frame.items) }];
+  }
+  return [];
+}
+
 export interface ClientEventMap {
   state: ClientState;
   /**
@@ -145,6 +210,8 @@ export interface ClientEventMap {
    * otherwise be dropped by the answer matcher once no request is waiting on them.
    */
   projection: Record<string, unknown>;
+  /** Spec 068 — decoded Host queue for ONE session; emitted per session from either frame kind. */
+  queue: SessionQueuePush;
   /** Socket dropped (also emitted on a failed connect / pin mismatch / local close / handshake timeout). */
   disconnected: { code: number; reason: string; retry: boolean };
   /** Host speaks a version this app cannot talk to (typed, never silent). */
@@ -1273,6 +1340,13 @@ export class CompanionClient {
       // Spec 018 (PROTOCOL.md:1200-1201): projection pushes carry no `requestId`. The task list and
       // goal follow the subscription filter, the baseline and turn outline go to the control
       // connection; all of them arrive here as ordinary pushes and are decoded by the caller.
+      // Spec 068: the gateway's Host-side waiting list. Decoded to display-safe text only;
+      // a malformed frame emits nothing and is never allowed to throw into the socket loop.
+      case 'session-queues':
+      case 'session-queue': {
+        for (const push of decodeSessionQueueFrame(f)) this.emit('queue', push, `frame:${f.kind}`);
+        return;
+      }
       case 'projection-baseline':
       case 'tasks-updated':
       case 'goal-updated':

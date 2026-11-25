@@ -38,7 +38,8 @@ describe('spec 054: pair link pin', () => {
   });
 
   it('native bare link is blocked; pin input is native only; no pin logging', () => {
-    assert.match(PANEL, /bareNativeLink/);
+    // Spec 065 handles native links before the web seam; bare ones keep the same refusal.
+    assert.match(PANEL, /link !== null && Platform\.OS !== 'web'/);
     assert.match(PANEL, /testID="pair-otp-pin"/);
     assert.doesNotMatch(PANEL, /console\.(log|info|warn|error)/);
     assert.match(PANEL, /placeholder=\{tr\('pair\.otpPinPlaceholder'\)\}/);

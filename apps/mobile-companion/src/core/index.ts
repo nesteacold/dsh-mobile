@@ -24,6 +24,8 @@ export type {
   ClientTransportSource,
   ConnectOptions,
   ConnectionTarget,
+  QueuedPromptView,
+  SessionQueuePush,
   UpdateRequired,
 } from './client';
 export { SessionsStore, MAX_SESSIONS, MAX_SESSION_AGE_MS, toEpochMs } from './sessions';

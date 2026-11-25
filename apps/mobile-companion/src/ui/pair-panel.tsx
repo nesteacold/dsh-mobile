@@ -51,6 +51,21 @@ type PairMode = 'code' | 'otp';
 /** Spec 043: granted camera, no decode within this window -> the distinct "paste the code" hint. */
 const QR_SCAN_TIMEOUT_MS = 12_000;
 
+/** Spec 063: bounded same-origin reachability probe. No OTP, token or credential is ever sent. */
+export const WEB_ORIGIN_PROBE_TIMEOUT_MS = 4_000;
+export async function probeWebOrigin(): Promise<boolean> {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), WEB_ORIGIN_PROBE_TIMEOUT_MS);
+  try {
+    const response = await fetch(`/precache.json?probe=${Date.now()}`, { cache: 'no-store', signal: abort.signal });
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function PairPanel(props: {
   controller: AppController;
   snapshot: AppStateSnapshot;
@@ -216,10 +231,19 @@ export function PairPanel(props: {
           return;
         }
         const link = parsePairLinkUrl(raw);
-        // Spec 054: a native OTP link MUST carry a pin. A bare one is refused by the same seam;
-        // a complete one is prefilled (address + code + pin) and still needs the user's tap.
-        const bareNativeLink = Platform.OS !== 'web' && link !== null && link.pin === undefined;
-        const decision = planPairSubmit(web, Platform.OS === 'web', link !== null && (Platform.OS === 'web' || bareNativeLink));
+        // Spec 065: on NATIVE a pinned link is a legitimate OTP link. Handle it BEFORE the web seam
+        // so it can never fall through to the web-only `otpLinkNative` refusal: prefill address +
+        // code + pin and let the user tap Pair (submitOtp then uses planNativeOtpSubmit). A bare
+        // native link keeps the exact existing refusal copy. Web ignores `a`/`p` as before.
+        if (link !== null && Platform.OS !== 'web') {
+          if (link.pin === undefined) {
+            setFailure('pair.error.otpLinkNative');
+            return;
+          }
+          applyPairLink(link);
+          return;
+        }
+        const decision = planPairSubmit(web, Platform.OS === 'web', link !== null);
         if (decision.kind === 'blocked') {
           if (decision.reason === 'otpNative' && link !== null) applyPairLink(link);
           else setFailure(refusalKey(decision));
@@ -367,6 +391,13 @@ export function PairPanel(props: {
         origin = native.origin;
         pin = native.pin;
       }
+      // Spec 063: a cached PWA must not open a socket or spend the OTP while its origin is offline.
+      if (Platform.OS === 'web' && !(await probeWebOrigin())) {
+        if (!gate.owns(lease)) return;
+        setFailure('pair.error.webOffline');
+        setFailureCode({ code: 'client/web-unreachable', stage: pairFailureStageFromCode('client/web-unreachable') });
+        return;
+      }
       setBusy(true);
       setConnectingTo(origin);
       // Spec 054: the pin is supplied on native from the pairing link (validated above); on web it
@@ -408,9 +439,17 @@ export function PairPanel(props: {
    * computed at render (not stored) so it can never outlive a controller swap, and only a GENERIC
    * failure shows it — a code with its own copy already says what went wrong.
    */
-  const failureDetail = failureCode === null || failure === null || failure !== 'pair.error.generic'
+  // Spec 062: on web the already-computed, redacted code/stage line is shown for ANY failed pair
+  // attempt so a device-side transport failure is diagnosable. Native keeps the demo-only rule.
+  const failureDetail = failureCode === null || failure === null
     ? null
-    : pairFailureDetail({ demo: controller.demoMode, code: failureCode.code, stage: failureCode.stage });
+    : Platform.OS === 'web'
+      // Spec 062: web always shows the redacted code/stage line.
+      ? pairFailureDetail({ demo: true, code: failureCode.code, stage: failureCode.stage })
+      // Native keeps the EXACT spec 032 rule: generic failures only, gated on controller.demoMode.
+      : failure === 'pair.error.generic'
+        ? pairFailureDetail({ demo: controller.demoMode, code: failureCode.code, stage: failureCode.stage })
+        : null;
 
   return (
     <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">

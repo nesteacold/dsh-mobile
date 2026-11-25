@@ -72,6 +72,7 @@ import { sessionDisplayTitle } from '../../src/ui/session-title';
 import { promptSendLabel, promptSendState } from '../../src/ui/prompt-state';
 import { redactArgsPreview } from '../../src/core';
 import type { ClientState, HistoryMessage } from '../../src/core';
+import type { HistoryImage } from '../../src/core/history';
 import { composerPalette, elevation, monoFont, sessionChromePalette, useTheme } from '../../src/ui/theme';
 import { MicHintButton, MicHintLine } from '../../src/ui/conversation/MicHintButton';
 import { AgentTeamPanel } from '../../src/ui/conversation/AgentTeamPanel';
@@ -100,8 +101,8 @@ import { ComposerModelRow, ModelPicker, modelUnavailableReasonKey } from '../../
 import { GlassSurface } from '../../src/ui/components/ui';
 import { MeshBackdrop } from '../../src/ui/components/ocean-mesh';
 // Spec 019 — permission chip + lower-only sheet (see specs/019-parity-wave3-high-risk-design).
-import { canLowerPermission, chipView, optionRows } from '../../src/ui/permission-lower';
-import { PermissionChip, PermissionSheetBody } from '../../src/ui/components/permission-lower';
+import { canLowerPermission, optionRows } from '../../src/ui/permission-lower';
+import { PermissionSheetBody } from '../../src/ui/components/permission-lower';
 import type { PermissionLowerOutcome, PermissionOptionsResult } from '../../src/core/permission-lower';
 import type { MessageKey } from '../../i18n';
 import { type Interpolate } from '../../i18n';
@@ -225,15 +226,44 @@ export function resolveHeaderBackground(colors: { bg: string; glassSolid: string
 export type ProgressPhase = 'sending' | 'processing' | null;
 
 /** Derived ONLY from existing state: no new wire, no private reasoning text in the indicator. */
+export const ACK_PROCESSING_WINDOW_MS = 4_000;
+
 export function progressPhase(input: {
   sending: boolean; outgoing: readonly { status: string }[]; running: boolean;
+  ackAt?: number | null; now?: number;
 }): ProgressPhase {
   // Only the outbox's non-terminal statuses mean "still sending". A REJECTED ('failed') item is
   // terminal and must not keep the indicator up forever after a refusal.
   const active = input.outgoing.some((item) => item.status === 'queued' || item.status === 'sent');
   if (input.sending || active) return 'sending';
   if (input.running) return 'processing';
+  // Spec 067: bridge the gap between `sent` and the Host's `running` flip with the LOCAL ack time.
+  if (input.outgoing.some((item) => item.status === 'failed')) return null;
+  const ackAt = input.ackAt ?? null;
+  if (ackAt !== null && (input.now ?? Date.now()) - ackAt < ACK_PROCESSING_WINDOW_MS) return 'processing';
   return null;
+}
+
+/**
+ * Spec 067 reviewer — the LOCAL ack marker's state machine. Pure so the exact gap can be tested:
+ * idle right after an ack keeps `processing`; a seen `running` phase followed by any other state
+ * ends it; failure/session switch/expiry clear it. No timer or wire frame lives in this helper.
+ */
+export interface AckMarker { sessionId: string; at: number; sawRunning: boolean }
+export function nextAckMarker(
+  marker: AckMarker | null,
+  input: { sessionId: string; state?: string; failed: boolean; now: number },
+): AckMarker | null {
+  if (marker === null || marker.sessionId !== input.sessionId || input.failed) return null;
+  if (input.state === 'running') return marker.sawRunning ? marker : { ...marker, sawRunning: true };
+  if (marker.sawRunning) return null;
+  if (input.now - marker.at >= ACK_PROCESSING_WINDOW_MS) return null;
+  return marker;
+}
+
+/** Spec 071 — store-authoritative oldest-first order; a settled card leaves this list itself. */
+export function orderedPendingQuestions(cards: readonly QuestionCardView[]): QuestionCardView[] {
+  return cards.filter((card) => card.status === 'pending' || card.status === 'answering');
 }
 
 /**
@@ -455,9 +485,11 @@ export default function SessionScreen() {
   useEffect(() => {
     if (subagentSession) return;
     if (snapshot.connection !== 'ready' || sessionId === '') return;
-    if (snapshot.models.length > 0) return;
+    // Spec 073: ALWAYS fetch THIS session's current model (open, switch, reconnect). The old
+    // `snapshot.models.length > 0` short-circuit meant only the first session was ever asked, so
+    // the pill kept showing whichever session had been selected last.
     void controller.listModels(sessionId);
-  }, [controller, sessionId, snapshot.connection, snapshot.models.length, subagentSession]);
+  }, [controller, sessionId, snapshot.connection, subagentSession]);
 
   /** Advance the pure machine and carry out only the command it returns (never from stale height). */
   const dispatchInitialScroll = (event: InitialScrollEvent): InitialScrollCommand => {
@@ -548,12 +580,36 @@ export default function SessionScreen() {
   // Consecutive tool/system rows collapse into one expandable line (parity A/D): once agent prose is
   // classified correctly, the transcript is prose with runs of tool activity between turns.
   const transcript = useMemo(() => groupTranscript(snapshot.history), [snapshot.history]);
+  // Spec 071 reviewer: the STORE is authoritative. A settled card leaves the pending list itself;
+  // the popup always shows the oldest remaining card, so a refused/answering card keeps its notice.
+  const pendingQuestions = useMemo(() => orderedPendingQuestions(snapshot.openQuestions), [snapshot.openQuestions]);
+  const activeQuestion = pendingQuestions[0] ?? null;
   // Spec 048 §4: derived from state the app ALREADY has. No new frame, no reasoning text inline;
   // ack/failure/turn end/history reload all clear it through these same existing fields.
+  // Spec 067: a LOCAL ack marker bridges `sent` → `running` without any new frame.
+  const [ackSeen, setAckSeen] = useState<AckMarker | null>(null);
+  const ackInput = {
+    sessionId,
+    state: session?.state,
+    failed: snapshot.outgoing.some((item) => item.status === 'failed'),
+  };
+  useEffect(() => {
+    setAckSeen((current) => nextAckMarker(current, { ...ackInput, now: Date.now() }));
+  }, [sessionId, session?.state, ackInput.failed]);
+  // A bounded timer forces the expiry even when no other state re-renders the screen.
+  useEffect(() => {
+    if (ackSeen === null || ackSeen.sessionId !== sessionId) return;
+    const remaining = Math.max(0, ACK_PROCESSING_WINDOW_MS - (Date.now() - ackSeen.at));
+    const timer = setTimeout(() => {
+      setAckSeen((current) => nextAckMarker(current, { ...ackInput, now: Date.now() }));
+    }, remaining);
+    return () => clearTimeout(timer);
+  }, [ackSeen, sessionId, session?.state, ackInput.failed]);
   const phase = progressPhase({
     sending,
     outgoing: snapshot.outgoing,
     running: session?.state === 'running',
+    ackAt: ackSeen !== null && ackSeen.sessionId === sessionId ? ackSeen.at : null,
   });
   // Spec 050: the start belongs to the CONTROLLER, so leaving and reopening this session while
   // the same turn is still processing does not restart the clock. A non-processing phase ends it.
@@ -615,9 +671,15 @@ export default function SessionScreen() {
       const sent = await controller.sendPrompt(payload, {
         ...(receiptIds.length === 0 ? {} : { files: receiptIds.map((receiptId) => ({ receiptId })) }),
       });
-      if (sent && receiptIds.length > 0) {
-        setAttachReceipts((current) => clearSnapshottedReceipts(current, sessionId, receiptIds));
+      if (sent) {
+        const at = controller.lastPromptAckAt?.() ?? Date.now();
+        setAckSeen({ sessionId, at, sawRunning: false });
+        if (receiptIds.length > 0) setAttachReceipts((current) => clearSnapshottedReceipts(current, sessionId, receiptIds));
       }
+    } catch (error) {
+      // Spec 067: a failed send must not leave the bounded processing acknowledgement up.
+      setAckSeen(null);
+      throw error;
     } finally {
       setSending(false);
     }
@@ -855,20 +917,21 @@ export default function SessionScreen() {
   /** The last receipt's fixed sentence (never the Host's message), and the preset it names. */
   const [permissionReceipt, setPermissionReceipt] = useState<{ key: MessageKey; preset: string | null } | null>(null);
   const [permissionSheetOpen, setPermissionSheetOpen] = useState(false);
+  /** Spec 073 — web-only in-sheet confirmation; never an Alert/window.confirm. */
+  const [pendingPermissionPreset, setPendingPermissionPreset] = useState<string | null>(null);
+  const [permissionWriting, setPermissionWriting] = useState(false);
+  const permissionWritingRef = useRef(false);
+  const permissionSessionRef = useRef(sessionId);
+  /** Spec 073 reviewer: one generation per mount/session; a stale generation can never write. */
+  const permissionLifecycleGen = useRef(0);
+  const permissionConfirmToken = useRef<{ token: number; gen: number; sessionId: string; preset: string } | null>(null);
+  const permissionTokenCounter = useRef(0);
+  const invalidatePermissionConfirmation = useCallback(() => {
+    permissionConfirmToken.current = null;
+  }, []);
 
-  /**
-   * Spec 019 — the preset the header chip shows, from the `permission-options` read this screen
-   * issues (see `loadPermissionOptions`). The session row does NOT carry it: `sessions` returns titles
-   * only, and the gateway's per-row filter drops `permissions` from both the list and its
-   * `projection-baseline`, so a chip fed from the row could never know it. Null hides the chip
-   * instead of guessing.
-   */
-  const permissionChip = chipView({
-    connection: snapshot.connection,
-    capabilities: snapshot.capabilities,
-    preset: permissionView !== null && permissionView.state === 'ready' ? permissionView.value.currentValue : null,
-    label: (preset: string) => tr('session.permissionChip', { preset }),
-  });
+  // Spec 057: `permissionView` still feeds the sheet's current value/options; the redundant
+  // projected header chip is gone, so `chipView` is no longer needed here.
 
   /**
    * Spec 018 — the agent preset label in the header subline (`projections.values.agentPreset`, parsed
@@ -887,11 +950,16 @@ export default function SessionScreen() {
    * silent empty list.
    */
   const loadPermissionOptions = useCallback(async () => {
+    // Spec 073: a reply from a PREVIOUS session/generation must not repaint this one (A -> B -> A).
+    const gen = permissionLifecycleGen.current;
+    const stillCurrent = () => permissionSessionRef.current === sessionId
+      && permissionLifecycleGen.current === gen;
     setPermissionReadFailed(false);
     try {
-      setPermissionView(await controller.readPermissionOptions(sessionId));
+      const view = await controller.readPermissionOptions(sessionId);
+      if (stillCurrent()) setPermissionView(view);
     } catch {
-      setPermissionReadFailed(true);
+      if (stillCurrent()) setPermissionReadFailed(true);
     }
   }, [controller, sessionId]);
 
@@ -920,45 +988,134 @@ export default function SessionScreen() {
    * `finally`). Android reports backdrop and back dismissal only through `onDismiss`, so that
    * releases the lock too — otherwise the rows would stay locked for the whole visit.
    */
+  /**
+   * Spec 073 Path B — the ONE write both platforms share. The caller holds a one-shot token; the
+   * checks and the consumption below run SYNCHRONOUSLY before the await, so two taps cannot both
+   * pass on web and a retained native Alert callback cannot send after close/switch/unmount.
+   */
+  const writePermissionLower = useCallback(
+    async (preset: string, token: { token: number; gen: number; sessionId: string; preset: string }) => {
+      const stillCurrent = () => permissionLifecycleGen.current === token.gen && permissionSessionRef.current === sessionId;
+      if (!stillCurrent()) return;
+      const current = permissionConfirmToken.current;
+      if (permissionWritingRef.current || current === null || current.token !== token.token
+        || current.gen !== token.gen || current.sessionId !== token.sessionId || current.preset !== token.preset) return;
+      permissionConfirmToken.current = null;
+      permissionWritingRef.current = true;
+      try {
+        const outcome: PermissionLowerOutcome = await controller.lowerPermission(sessionId, preset);
+        if (!stillCurrent()) return;
+        setPermissionReceipt(
+          outcome.accepted
+            ? { key: 'session.permissionApplied', preset: outcome.currentValue ?? outcome.preset }
+            : { key: outcome.message, preset: null },
+        );
+      } catch (error) {
+        if (!stillCurrent()) return;
+        setPermissionReceipt({ key: permissionErrorKey((error as { code?: string } | null)?.code), preset: null });
+      } finally {
+        if (stillCurrent()) {
+          setPermissionBusy(false);
+          setPermissionWriting(false);
+          permissionWritingRef.current = false;
+          setPendingPermissionPreset(null);
+          void loadPermissionOptions();
+        }
+      }
+    },
+    [controller, loadPermissionOptions, sessionId],
+  );
+
+  /** Issue the ONE token that may be consumed by a write for this session/preset. */
+  const issuePermissionToken = useCallback((preset: string) => {
+    const token = {
+      token: ++permissionTokenCounter.current,
+      gen: permissionLifecycleGen.current,
+      sessionId,
+      preset,
+    };
+    permissionConfirmToken.current = token;
+    return token;
+  }, [sessionId]);
+
+  /** Cancel the confirmation: invalidates any token and releases the rows without a write. */
+  const cancelPendingPermission = useCallback(() => {
+    invalidatePermissionConfirmation();
+    setPendingPermissionPreset(null);
+    // A real write still holds the lock (closing during a write must not unlock for a double submit).
+    if (!permissionWritingRef.current) setPermissionBusy(false);
+  }, [invalidatePermissionConfirmation]);
+
   const confirmPermissionLower = useCallback(
     (preset: string) => {
+      if (isWeb) {
+        issuePermissionToken(preset);
+        setPendingPermissionPreset(preset);
+        setPermissionBusy(true);
+        return;
+      }
+      const token = issuePermissionToken(preset);
       setPermissionBusy(true);
       Alert.alert(
         tr('session.permissionConfirmTitle', { preset }),
         tr('session.permissionConfirmBody'),
         [
-          { text: tr('common.cancel'), style: 'cancel', onPress: () => setPermissionBusy(false) },
+          { text: tr('common.cancel'), style: 'cancel', onPress: cancelPendingPermission },
           {
             text: tr('session.permissionConfirm'),
             onPress: () => {
-              // Already locked at the tap; the write only keeps holding it.
-              void (async () => {
-                try {
-                  const outcome: PermissionLowerOutcome = await controller.lowerPermission(sessionId, preset);
-                  setPermissionReceipt(
-                    outcome.accepted
-                      ? { key: 'session.permissionConfirm', preset: outcome.currentValue ?? outcome.preset }
-                      : { key: outcome.message, preset: null },
-                  );
-                } catch (error) {
-                  setPermissionReceipt({ key: permissionErrorKey((error as { code?: string } | null)?.code), preset: null });
-                } finally {
-                  setPermissionBusy(false);
-                  void loadPermissionOptions();
-                }
-              })();
+              // The token must still be current: a retained callback after close/switch/unmount
+              // is rejected synchronously inside the write.
+              void writePermissionLower(preset, token);
             },
           },
         ],
         {
           cancelable: true,
-          // Backdrop tap / Android back never reach a button: release the lock like a cancel.
-          onDismiss: () => setPermissionBusy(false),
+          // Backdrop tap / Android back never reach a button: cancel releases the lock and the token.
+          onDismiss: cancelPendingPermission,
         },
       );
     },
-    [controller, loadPermissionOptions, sessionId, tr],
+    [cancelPendingPermission, issuePermissionToken, tr, writePermissionLower],
   );
+
+  const submitPendingPermission = useCallback(() => {
+    const preset = pendingPermissionPreset;
+    if (preset === null) return;
+    const token = permissionConfirmToken.current;
+    if (token === null || token.sessionId !== sessionId || token.preset !== preset) {
+      cancelPendingPermission();
+      return;
+    }
+    setPermissionWriting(true);
+    setPendingPermissionPreset(null);
+    void writePermissionLower(preset, token);
+  }, [cancelPendingPermission, pendingPermissionPreset, sessionId, writePermissionLower]);
+
+  // const lifecycleStart: session-change/unmount lifecycle guard (spec 073 reviewer).
+  /**
+   * Spec 073 — a session change (and unmount) resets EVERYTHING this sheet shows, invalidates any
+   * unconfirmed token and bumps the generation so an in-flight read/write whose completion lands
+   * later is discarded (A -> B -> A cannot revive an old reply).
+   */
+  useEffect(() => {
+    permissionLifecycleGen.current += 1;
+    permissionConfirmToken.current = null;
+    permissionWritingRef.current = false;
+    setPermissionView(null);
+    setPermissionReceipt(null);
+    setPermissionReadFailed(false);
+    setPermissionBusy(false);
+    setPermissionWriting(false);
+    setPendingPermissionPreset(null);
+    setPermissionSheetOpen(false);
+    return () => {
+      // Unmount: a retained native Alert callback can never send a write.
+      permissionLifecycleGen.current += 1;
+      permissionConfirmToken.current = null;
+    };
+  }, [sessionId]);
 
   const loadTeam = useCallback(async () => {
     try {
@@ -1038,6 +1195,79 @@ export default function SessionScreen() {
     void loadStats();
   }, [statsOpen, loadStats]);
 
+  /**
+   * Spec 058 — the metadata band. On web it is a SECOND full-width row under the title/actions row;
+   * native keeps it inline in the title block (spec 055). Same content and test IDs on both paths.
+   */
+  /**
+   * Spec 070 — web groups host / status / agent with equal separators and a shared vertical centre.
+   * Native keeps the spec 055 single-row layout byte-for-byte.
+   */
+  const metadataRow = isWeb ? (
+    <View
+      style={[styles.subline, { overflow: 'hidden' as const, minWidth: 0, flex: 1, marginTop: 4, gap: 0, minHeight: 20 }]}
+      testID="session-header-metadata"
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'center', alignSelf: 'center', minHeight: 20, flexShrink: 1, minWidth: 0 }}>
+        <View style={{ width: hit + space.sm - space.xs, flexShrink: 0, alignItems: 'center', justifyContent: 'center', height: 20 }}>
+          <Monitor size={20} color={chrome.textMuted} accessibilityLabel={snapshot.activeHost?.name ?? tr('common.host')} />
+        </View>
+        <Text
+          style={[type.captionSmall, { color: chrome.textMuted, flexShrink: 1, minWidth: 0 }]}
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          testID="session-header-host"
+        >
+          {tr('common.host')}
+        </Text>
+      </View>
+      {session === undefined ? null : (
+        <>
+          <Text style={[type.captionSmall, { color: chrome.textFaint, flexShrink: 0, paddingHorizontal: space.xs }]} testID="session-header-separator">·</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', alignSelf: 'center', minHeight: 20, flexShrink: 0 }} testID="session-header-status">
+            <SessionStatusPill state={session.state} label={statusWord(tr, session.state)} plain centeredDot labelColor={chrome.text} mutedLabelColor={chrome.textMuted} />
+          </View>
+        </>
+      )}
+      {agentPresetLabel === null ? null : (
+        <>
+          <Text style={[type.captionSmall, { color: chrome.textFaint, flexShrink: 0, paddingHorizontal: space.xs }]} testID="session-header-separator">·</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', alignSelf: 'center', minHeight: 20, flexShrink: 1, minWidth: 0 }}>
+            <Text
+              style={[type.captionSmall, { color: chrome.textMuted, flexShrink: 1, minWidth: 0 }]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              testID="session-agent-preset"
+            >
+              {agentPresetLabel}
+            </Text>
+          </View>
+        </>
+      )}
+    </View>
+  ) : (
+    <View style={[styles.subline, { gap: space.xs }]} testID="session-header-metadata">
+      <Monitor size={20} color={chrome.textMuted} accessibilityLabel={snapshot.activeHost?.name ?? tr('common.host')} />
+      <Text style={[type.captionSmall, { color: chrome.textMuted, flexShrink: 1, minWidth: 0 }]} numberOfLines={1} testID="session-header-host">
+        {snapshot.activeHost?.name ?? tr('common.host')}
+      </Text>
+      {session === undefined ? null : (
+        <>
+          <Text style={[type.captionSmall, { color: chrome.textFaint }]}>·</Text>
+          <SessionStatusPill state={session.state} label={statusWord(tr, session.state)} plain />
+        </>
+      )}
+      {agentPresetLabel === null ? null : (
+        <>
+          <Text style={[type.captionSmall, { color: chrome.textFaint }]}>·</Text>
+          <Text style={[type.captionSmall, { color: chrome.textMuted, flexShrink: 1, minWidth: 0 }]} numberOfLines={1} ellipsizeMode="tail" testID="session-agent-preset">
+            {agentPresetLabel}
+          </Text>
+        </>
+      )}
+    </View>
+  );
+
   return (
     <KeyboardAvoidingView
       style={[styles.container, { position: 'relative', backgroundColor: colors.screenBackground }]}
@@ -1053,6 +1283,10 @@ export default function SessionScreen() {
             paddingHorizontal: space.md,
             paddingBottom: space.sm,
             borderBottomColor: colors.border,
+            // Spec 058: web stacks row1 (back/title/actions) above row2 (metadata). Native keeps
+            // the single horizontal band from spec 055.
+            flexDirection: isWeb ? 'column' : 'row',
+            alignItems: isWeb ? 'stretch' : 'center',
             // Spec 048: the header still FLOATS (shadow/border/layout unchanged), but on web the
             // fill is the opaque same-scheme token so scrolled transcript text cannot bleed through
             // the title. Native keeps the original translucent paper look.
@@ -1065,9 +1299,9 @@ export default function SessionScreen() {
           },
         ]}
       >
-        {/* Image 04/05: a ROUND translucent back control, one-line title, the metadata on a second
-            line, and a round "⋯". The status pill used to sit inline between title and "⋯", which
-            truncated the title on device — it belongs on the subline, next to the computer name. */}
+        {/* Spec 058: explicit row 1 — back, flexible title, and the non-shrinking action block. */}
+        <View style={styles.headerRow1}>
+        {/* Image 04/05: a ROUND translucent back control, one-line title, and a round "⋯". */}
         <TouchableOpacity
           style={[
             styles.roundButton,
@@ -1094,9 +1328,9 @@ export default function SessionScreen() {
 
         {/* Three zones like upstream ConversationTopBar: navigation | flexible title | actions.
             The actions are flexShrink:0 so a long title/subline can never overlap a button. */}
-        <View style={[styles.headerTitles, { marginHorizontal: space.sm }]}>
+        <View style={[styles.headerTitles, { marginHorizontal: space.sm, ...(isWeb ? { justifyContent: 'center' as const } : {}) }]}>
           <Text
-            style={[type.subheading, { color: chrome.text }]}
+            style={[type.subheading, { color: chrome.text, minWidth: 0 }]}
             numberOfLines={1}
             ellipsizeMode="tail"
             accessibilityRole="header"
@@ -1104,44 +1338,7 @@ export default function SessionScreen() {
           >
             {session === undefined ? tr('common.host') : sessionDisplayTitle(session, tr, locale)}
           </Text>
-          <View style={[styles.subline, { gap: space.xs }]}>
-            <Monitor
-              size={20}
-              color={chrome.textMuted}
-              accessibilityLabel={snapshot.activeHost?.name ?? tr('common.host')}
-            />
-            <Text style={[type.captionSmall, { color: chrome.textMuted, flexShrink: 1 }]} numberOfLines={1}>
-              {snapshot.activeHost?.name ?? tr('common.host')}
-            </Text>
-            {session === undefined ? null : (
-              <>
-                <Text style={[type.captionSmall, { color: chrome.textFaint }]}>·</Text>
-                <SessionStatusPill state={session.state} label={statusWord(tr, session.state)} plain />
-              </>
-            )}
-            {/* Spec 018: the agent preset this session runs — text only, never a control. The
-                phone cannot choose or change a preset. Absent (older gateway or unknown preset)
-                hides the label instead of showing an empty one. */}
-            {agentPresetLabel === null ? null : (
-              <>
-                <Text style={[type.captionSmall, { color: chrome.textFaint }]}>·</Text>
-                <Text
-                  style={[type.captionSmall, { color: chrome.textMuted, flexShrink: 1 }]}
-                  numberOfLines={1}
-                  testID="session-agent-preset"
-                >
-                  {agentPresetLabel}
-                </Text>
-              </>
-            )}
-            {/* Spec 019: the preset the Host projects for this session. Hidden — not drawn
-                disabled — without the `permission-lower` capability or without a projection. */}
-            {permissionChip === null ? null : (
-              <View style={styles.headerChip} testID="session-permission-chip">
-                <PermissionChip preset={permissionChip.preset} hint={permissionChip.label} onPress={() => setPermissionSheetOpen(true)} />
-              </View>
-            )}
-          </View>
+          {isWeb ? null : metadataRow}
         </View>
 
         <View style={styles.headerActions}>
@@ -1151,7 +1348,11 @@ export default function SessionScreen() {
         <TouchableOpacity
           style={[
             styles.roundButton,
-            { minWidth: hit, minHeight: hit, alignItems: 'center', justifyContent: 'center' },
+            {
+              minWidth: hit, minHeight: hit, alignItems: 'center', justifyContent: 'center',
+              // Spec 066: on web the ring is a round control like back/shield/more, not a bare icon.
+              ...(isWeb ? { width: hit, height: hit, borderRadius: radius.circle, backgroundColor: colors.surface } : {}),
+            },
           ]}
           accessibilityRole="button"
           accessibilityLabel={tr('session.contextUsage')}
@@ -1224,6 +1425,11 @@ export default function SessionScreen() {
           <Ellipsis size={22} color={colors.text} accessibilityLabel={tr('session.more')} />
         </TouchableOpacity>
         </View>
+        </View>
+        {/* Spec 058: the metadata is a SECOND full-width row on web, below every action button. */}
+        {/* Spec 059: web row2 starts at the title's x (Back width + its margin) and ends at the
+            action block's right edge; native keeps the inline metadata inside the title block. */}
+        {isWeb ? <View style={styles.headerRow2}>{metadataRow}</View> : null}
       </View>
 
       {/* Spec 018 item 5: the session's goal and checklist, pinned directly under the header and
@@ -1387,16 +1593,6 @@ export default function SessionScreen() {
           />
         ))}
 
-        {snapshot.openQuestions.map((card) => (
-          <QuestionCardView
-            key={`${card.sessionId}:${card.rpcId}`}
-            card={card}
-            tr={tr}
-            onSubmit={(answers) => void controller.decideQuestion(card.rpcId, answers)}
-            onSkip={() => void controller.decideQuestion(card.rpcId, [], true)}
-          />
-        ))}
-
         {snapshot.history.length === 0 ? (
           <View style={[styles.centerArea, { padding: space.xxxl }]}>
             {shouldShowNoMessage({
@@ -1482,6 +1678,7 @@ export default function SessionScreen() {
           visible={modelPickerOpen}
           items={snapshot.models}
           currentId={snapshot.currentModel?.id ?? null}
+          currentProvider={snapshot.currentModel?.provider ?? null}
           state={snapshot.models.length > 0 ? { status: 'ready' } : { status: 'idle' }}
           onSelect={(model) => {
             setModelPickerOpen(false);
@@ -1545,6 +1742,22 @@ export default function SessionScreen() {
               opacity: phase === 'processing' && !reduceMotion ? pulse : 1,
             }} />
             <Text style={[type.captionSmall, { color: isWeb ? chrome.textMuted : colors.textMuted }]}>{phaseLabel}</Text>
+          </View>
+        )}
+        {/* Spec 068: Host-side waiting prompts are read-only metadata, never transcript bubbles. */}
+        {snapshot.queued.length === 0 ? null : (
+          <View style={{ gap: space.xxs, paddingHorizontal: space.md, paddingBottom: space.xs }} testID="session-queued-prompts" accessibilityRole="summary" accessibilityLabel={tr('session.queuedTitle')}>
+            <Text style={[type.captionSmall, { color: chrome.textMuted }]}>{tr('session.queuedTitle')}</Text>
+            {snapshot.queued.map((item) => (
+              <View key={item.id} style={{ flexDirection: 'row', gap: space.xs, alignItems: 'center' }} testID="session-queued-prompt">
+                {item.placement === 'queued' ? null : (
+                  <Text style={[type.captionSmall, { color: chrome.textFaint }]}>{tr(item.placement === 'steering' ? 'session.queuedSteering' : 'session.queuedContext')}</Text>
+                )}
+                <Text numberOfLines={1} style={[type.captionSmall, { color: chrome.textMuted, flexShrink: 1 }]}>
+                  {item.hasQuote ? `› ${item.text}` : item.text}
+                </Text>
+              </View>
+            ))}
           </View>
         )}
         <GlassSurface
@@ -1621,23 +1834,32 @@ export default function SessionScreen() {
           />
           {/* Image 06: the model pill lives INSIDE the capsule on its own row, with the send control
               as a round icon button next to it. No "+"/mic: there is nothing behind them yet (P2). */}
-          <View style={[styles.composerRow, { gap: space.sm }]}>
-            {subagentSession ? (
-              // A subagent session's model cannot be changed from here (the `models` request fails
-              // with `session/agent-busy`), so there is no pill and no round trip — one honest line.
-              <Text style={[type.captionSmall, { color: chrome.textMuted, flexShrink: 1 }]} numberOfLines={1}>
-                {tr('authoring.modelSubagent')}
-              </Text>
-            ) : (
-              <ComposerModelRow
-                currentModel={snapshot.currentModel}
-                hasCatalog={snapshot.models.length > 0}
-                onOpenModel={() => setModelPickerOpen(true)}
-                hint={tr('authoring.model')}
-                palette={isWeb ? chrome : undefined}
-              />
-            )}
-            <View style={{ flex: 1 }} />
+          <View style={[styles.composerRow, { gap: space.sm, ...(isWeb ? { width: '100%' as const, minWidth: 0, flexShrink: 1 } : {}) }]}>
+            {/* Spec 066b: the model pill's own row does not shrink; wrap it in a shrinkable web
+                container so attach/mic/send keep their 44px targets inside the capsule. */}
+            <View style={isWeb ? { flexShrink: 1, minWidth: 0 } : null}>
+              {subagentSession ? (
+                // A subagent session's model cannot be changed from here (the `models` request fails
+                // with `session/agent-busy`), so there is no pill and no round trip — one honest line.
+                <Text style={[type.captionSmall, { color: chrome.textMuted, flexShrink: 1 }]} numberOfLines={1}>
+                  {tr('authoring.modelSubagent')}
+                </Text>
+              ) : (
+                <ComposerModelRow
+                  currentModel={snapshot.currentModel}
+                  hasCatalog={snapshot.models.length > 0}
+                  onOpenModel={() => {
+                    // Spec 073: reopening the picker re-reads THIS session's current model.
+                    void controller.listModels(sessionId);
+                    setModelPickerOpen(true);
+                  }}
+                  hint={tr('authoring.model')}
+                  palette={isWeb ? chrome : undefined}
+                />
+              )}
+            </View>
+            {/* Spec 066: on web the unbounded flex spacer pushed `send` past the capsule padding. */}
+            {isWeb ? null : <View style={{ flex: 1 }} />}
             {/* Spec 041 FR-2: the attach control is always visible; a missing `attachments:write`
                 grant is explained by the sheet instead of hiding the button. */}
             <TouchableOpacity
@@ -1887,7 +2109,10 @@ export default function SessionScreen() {
         visible={permissionSheetOpen}
         transparent
         animationType="slide"
-        onRequestClose={() => setPermissionSheetOpen(false)}
+        onRequestClose={() => {
+          if (isWeb) cancelPendingPermission();
+          setPermissionSheetOpen(false);
+        }}
       >
         <View style={[styles.teamScreen, { backgroundColor: colors.bg }]}>
           <View style={[styles.teamHeader, { paddingHorizontal: space.lg, paddingTop: 48, paddingBottom: space.sm, borderBottomColor: colors.border }]}>
@@ -1895,7 +2120,10 @@ export default function SessionScreen() {
             <TouchableOpacity
               accessibilityRole="button"
               accessibilityLabel={tr('common.cancel')}
-              onPress={() => setPermissionSheetOpen(false)}
+              onPress={() => {
+                if (isWeb) cancelPendingPermission();
+                setPermissionSheetOpen(false);
+              }}
               testID="permission-close"
               style={{ minWidth: hit, minHeight: hit, alignItems: 'center', justifyContent: 'center' }}
             >
@@ -1916,8 +2144,8 @@ export default function SessionScreen() {
             busy={permissionBusy}
             receipt={permissionReceipt === null
               ? null
-              : permissionReceipt.key === 'session.permissionConfirm' && permissionReceipt.preset !== null
-                ? tr('session.permissionConfirm', { preset: permissionReceipt.preset })
+              : permissionReceipt.key === 'session.permissionApplied' && permissionReceipt.preset !== null
+                ? tr('session.permissionApplied', { preset: permissionReceipt.preset })
                 : tr(permissionReceipt.key)}
             labels={{
               current: tr('session.permissionCurrent', { preset: permissionSheetCurrent(permissionView) }),
@@ -1929,6 +2157,15 @@ export default function SessionScreen() {
             }}
             onRetry={() => void loadPermissionOptions()}
             onChoose={confirmPermissionLower}
+            webConfirm={isWeb ? {
+              preset: pendingPermissionPreset,
+              title: pendingPermissionPreset === null ? null : tr('session.permissionConfirmTitle', { preset: pendingPermissionPreset }),
+              body: tr('session.permissionConfirmBody'),
+              cancel: tr('common.cancel'),
+              submit: tr('session.permissionConfirm'),
+              onCancel: cancelPendingPermission,
+              onSubmit: submitPendingPermission,
+            } : null}
           />
         </View>
       </Modal>
@@ -2002,6 +2239,32 @@ export default function SessionScreen() {
           </View>
         </Pressable>
       </Modal>
+      {/* Spec 071: pending questions are a MODAL over the conversation, never inline transcript rows. */}
+      <Modal
+        visible={activeQuestion !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => undefined}
+      >
+        <View style={[styles.scrim, { justifyContent: 'center', paddingTop: insets.top, paddingBottom: insets.bottom, backgroundColor: 'rgba(0,0,0,0.55)', paddingHorizontal: space.md }]} testID="question-overlay">
+          {activeQuestion === null ? null : (
+            <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', paddingVertical: space.lg }} keyboardShouldPersistTaps="handled">
+              {pendingQuestions.length > 1 ? (
+                <Text style={[type.caption, { color: colors.textMuted, textAlign: 'center' }]} testID="question-counter">
+                  {tr('question.counter', { index: 1, total: pendingQuestions.length })}
+                </Text>
+              ) : null}
+              <QuestionCardView
+                key={`${activeQuestion.sessionId}:${activeQuestion.rpcId}`}
+                card={activeQuestion}
+                tr={tr}
+                onSubmit={(answers) => { void controller.decideQuestion(activeQuestion.rpcId, answers); }}
+                onSkip={() => { void controller.decideQuestion(activeQuestion.rpcId, [], true); }}
+              />
+            </ScrollView>
+          )}
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -2042,6 +2305,27 @@ function permissionSheetCurrent(view: PermissionOptionsResult | null): string {
  * are not prose, so they get a bubble and a compact muted pill respectively (Clarklevis draws
  * its tool calls the same way).
  */
+/** Spec 067: bounded, themed metadata chips. No bytes, id, URL or image library is involved. */
+function AttachmentChips({ images, tr }: { images: readonly HistoryImage[]; tr: Interpolate }) {
+  const { colors, type, space, radius } = useTheme();
+  if (images.length === 0) return null;
+  return (
+    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: space.xs }} testID="session-image-attachments">
+      {images.map((image, index) => {
+        const dimensions = image.width !== undefined && image.height !== undefined ? ` · ${image.width}×${image.height}` : '';
+        const label = image.name !== undefined && image.name !== ''
+          ? `${image.name}${dimensions}`
+          : `${tr('session.imageAttachment')}${dimensions}`;
+        return (
+          <View key={index} style={{ paddingHorizontal: space.sm, paddingVertical: space.xxs, borderRadius: radius.pill, backgroundColor: colors.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border, maxWidth: 220 }} accessibilityRole="text" accessibilityLabel={label}>
+            <Text numberOfLines={1} style={[type.captionSmall, { color: colors.textMuted }]}>{label}</Text>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
 function MessageRow(props: {
   message: HistoryMessage;
   tr: Interpolate;
@@ -2082,6 +2366,7 @@ function MessageRow(props: {
         ]}
       >
         <Text style={[type.body, { color: colors.text }]}>{message.text}</Text>
+        <AttachmentChips images={message.images ?? []} tr={tr} />
         <PromptSendState message={message} />
       </Pressable>
     );
@@ -2091,6 +2376,7 @@ function MessageRow(props: {
     <View style={[styles.assistant, { gap: space.xxs }]}>
       <Pressable onLongPress={() => onReply(message)} accessibilityHint={tr('session.reply')}>
         <Markdown source={message.text} onOpenLink={onOpenLink} labels={markdownLabels} />
+        <AttachmentChips images={message.images ?? []} tr={tr} />
       </Pressable>
       {/* Wave 1 (ProcessReasoningDisclosure.kt): the model's thinking stays folded under the answer. */}
       {message.reasoning === undefined ? null : (
@@ -2450,12 +2736,13 @@ function bannerCopy(
 const styles = StyleSheet.create({
   container: { flex: 1 },
   header: { flexDirection: 'row', alignItems: 'center', borderBottomWidth: StyleSheet.hairlineWidth },
+  headerRow1: { flexDirection: 'row', alignItems: 'center', width: '100%' },
+  headerRow2: { flexDirection: 'row', alignItems: 'center', width: '100%' },
   roundButton: { alignItems: 'center', justifyContent: 'center' },
   messageActions: { flexDirection: 'row', alignItems: 'center' },
   messageAction: { flexDirection: 'row', alignItems: 'center' },
   headerTitles: { flex: 1, minWidth: 0 },
   headerActions: { flexDirection: 'row', alignItems: 'center', flexShrink: 0 },
-  headerChip: { maxWidth: 132, flexShrink: 1, overflow: 'hidden' },
   subline: { flexDirection: 'row', alignItems: 'center', minWidth: 0 },
   composerRow: { flexDirection: 'row', alignItems: 'center' },
   scrollBottom: { position: 'absolute', left: 0, right: 0, alignItems: 'flex-end', paddingRight: 16 },

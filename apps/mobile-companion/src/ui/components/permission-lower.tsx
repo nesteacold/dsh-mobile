@@ -59,12 +59,22 @@ export function PermissionSheetBody(props: {
   onRetry: () => void;
   /** Tapping a row: the screen asks its confirmation dialog before sending anything. */
   onChoose: (preset: string) => void;
+  /** Spec 073 — web-only in-sheet confirmation; native keeps its Alert and passes null. */
+  webConfirm?: {
+    preset: string | null;
+    title: string | null;
+    body: string;
+    cancel: string;
+    submit: string;
+    onCancel: () => void;
+    onSubmit: () => void;
+  } | null;
 }) {
   const { colors, type } = useTheme();
   return (
     <View style={styles.sheetBody} testID="permission-sheet">
       {props.currentValue === null ? null : (
-        <Text style={[type.caption, styles.inset]} numberOfLines={1} testID="permission-current">
+        <Text style={[type.caption, styles.inset, { color: colors.textMuted }]} numberOfLines={1} testID="permission-current">
           {props.labels.current}
         </Text>
       )}
@@ -103,6 +113,34 @@ export function PermissionSheetBody(props: {
           ))}
         </ScrollView>
       )}
+      {props.webConfirm === null || props.webConfirm === undefined || props.webConfirm.preset === null ? null : (
+        <View style={[styles.confirmPanel, { borderColor: colors.border, backgroundColor: colors.surface }]} testID="permission-confirm-panel" accessibilityRole="alert">
+          <Text style={[type.body, { color: colors.text }]}>{props.webConfirm.title}</Text>
+          <Text style={[type.captionSmall, { color: colors.textMuted }]}>{props.webConfirm.body}</Text>
+          <View style={styles.confirmActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={props.webConfirm.cancel}
+              onPress={props.webConfirm.onCancel}
+              hitSlop={8}
+              testID="permission-confirm-cancel"
+              style={[styles.confirmButton, { borderColor: colors.border }]}
+            >
+              <Text style={[type.body, { color: colors.text }]}>{props.webConfirm.cancel}</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={props.webConfirm.submit}
+              onPress={props.webConfirm.onSubmit}
+              hitSlop={8}
+              testID="permission-confirm-submit"
+              style={[styles.confirmButton, { borderColor: colors.accent, backgroundColor: colors.accent }]}
+            >
+              <Text style={[type.body, { color: colors.onAccent }]}>{props.webConfirm.submit}</Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
     </View>
   );
 }
@@ -123,4 +161,7 @@ const styles = StyleSheet.create({
   line: { paddingHorizontal: space.sm, paddingVertical: space.sm },
   list: { maxHeight: 360 },
   row: { gap: space.xxs, minHeight: 48, justifyContent: 'center', paddingHorizontal: space.sm },
+  confirmPanel: { gap: space.xs, paddingHorizontal: space.md, paddingVertical: space.sm, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md },
+  confirmActions: { flexDirection: 'row', gap: space.sm, justifyContent: 'flex-end' },
+  confirmButton: { minHeight: 44, justifyContent: 'center', paddingHorizontal: space.md, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.sm },
 });

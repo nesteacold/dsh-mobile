@@ -12,12 +12,11 @@ import type { HistoryMessage } from '../../core/history';
 import type { Interpolate } from '../../../i18n';
 import { useTheme } from '../theme';
 import { ToolRow } from './ToolRow';
+import { parseToolActivity, toolActivityLabel } from './tool-activity';
 
-/** The one-line label of an activity row (our rows carry no tool name — see ToolRow's header). */
-function labelFor(message: HistoryMessage, tr: Interpolate): string {
-  if (message.role === 'tool') return tr('session.role.tool');
-  if (message.role === 'system') return tr('session.role.system');
-  return tr('session.role.other');
+/** Spec 069: the verb/subject is parsed from the row's existing text, never invented. */
+function activityFor(message: HistoryMessage, tr: Interpolate) {
+  return parseToolActivity(message.text, tr, message.toolKind);
 }
 
 export function ToolGroup({ rows, tr }: { rows: HistoryMessage[]; tr: Interpolate }) {
@@ -29,11 +28,16 @@ export function ToolGroup({ rows, tr }: { rows: HistoryMessage[]; tr: Interpolat
   if (rows.length === 1) {
     const only = rows[0];
     if (only === undefined) return null;
-    return <ToolRow label={labelFor(only, tr)} text={only.text} />;
+    const activity = activityFor(only, tr);
+    return <ToolRow label={toolActivityLabel(activity)} text={activity.detail ?? activity.subject ?? ''} />;
   }
 
   if (!open) {
-    const summary = tr('session.toolsCollapsed', { count: rows.length });
+    const first = rows[0];
+    const activity = first === undefined ? null : activityFor(first, tr);
+    const label = activity === null ? tr('session.role.tool') : toolActivityLabel(activity);
+    // Spec 069: say WHAT happened first; the row count is only a trailing secondary marker.
+    const summary = rows.length > 1 ? `${label} · ${rows.length}` : label;
     return (
       <Pressable
         accessibilityRole="button"
@@ -61,9 +65,10 @@ export function ToolGroup({ rows, tr }: { rows: HistoryMessage[]; tr: Interpolat
 
   return (
     <View style={{ gap: space.xs }}>
-      {rows.map((row) => (
-        <ToolRow key={row.id} label={labelFor(row, tr)} text={row.text} />
-      ))}
+      {rows.map((row) => {
+        const activity = activityFor(row, tr);
+        return <ToolRow key={row.id} label={toolActivityLabel(activity)} text={activity.detail ?? activity.subject ?? ''} />;
+      })}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={tr('common.cancel')}

@@ -202,14 +202,12 @@ describe('spec 032 (i): a garbled pairing payload is diagnosed as stage=parse', 
     const source = readFileSync(PANEL, 'utf8');
     // The line has its own hook and is fed by a value gated on the controller's demo mode.
     assert.ok(source.includes('testID="pair-failure-detail"'), 'the detail line has its own hook');
+    // Spec 062 adds a web-only branch; native still gates on the controller's demo mode.
     assert.ok(
-      /const failureDetail = [\s\S]{0,400}?pairFailureDetail\(\{ demo: controller\.demoMode,/.test(source),
-      'the line is gated on the controller\'s demo mode',
+      /pairFailureDetail\(\{ demo: controller\.demoMode,/.test(source),
+      'the native line is gated on the controller\'s demo mode',
     );
-    assert.ok(
-      source.includes("failure !== 'pair.error.generic'"),
-      'only a GENERIC failure gets the line: a code with its own copy already says what went wrong',
-    );
+    assert.ok(source.includes("failure === 'pair.error.generic'"));
     // The human copy is untouched: the same key is still rendered, above the line.
     assert.ok(source.includes('{tr(failure)}'), 'the human copy is unchanged');
     assert.equal(
@@ -358,11 +356,10 @@ describe('spec 032 (iii): a normal build shows no diagnosis line', () => {
   it('the panel never hard-codes demo mode on, and renders nothing when the value is null', () => {
     const source = readFileSync(PANEL, 'utf8');
     assert.ok(/failureDetail !== null \? \(/.test(source), 'the element is conditional on a non-null value');
-    assert.equal(
-      /pairFailureDetail\(\{[^}]*demo: true/.test(source),
-      false,
-      'the panel must never hard-code demo mode on',
-    );
+    // Spec 062 permits `demo: true` ONLY in the web-only branch; native keeps controller.demoMode.
+    assert.match(source, /Platform\.OS === 'web'/);
+    assert.match(source, /: failure === 'pair\.error\.generic'/);
+    assert.match(source, /pairFailureDetail\(\{ demo: true,/);
   });
 });
 

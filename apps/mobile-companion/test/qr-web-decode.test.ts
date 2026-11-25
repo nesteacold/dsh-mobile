@@ -302,7 +302,7 @@ describe('self-hosted WASM, service worker and CSP (spec 043)', () => {
     const sw = readFileSync(SW, 'utf8');
     assert.ok(sw.includes(`'${STAMPED_PATH}'`), 'the exact stamped path is a shell asset');
     assert.equal(/\*\.wasm|\\\.wasm|\/wasm/.test(sw), false, 'no generic WASM allowlist');
-    assert.match(sw, /const CACHE = 'dsh-shell-v6'/, 'v6 so an old PWA drops the stale decoder');
+    assert.match(sw, /const CACHE = 'dsh-shell-v8'/, 'spec 063 bumps the shell for the origin preflight');
     // Upgrade: install precaches the exact entry; activate deletes every other cache name.
     assert.match(sw, /const cache = await caches\.open\(CACHE\)/);
     assert.match(sw, /names\.filter\(\(name\) => name !== CACHE\)\.map\(\(name\) => caches\.delete\(name\)\)/,
@@ -332,7 +332,7 @@ describe('self-hosted WASM, service worker and CSP (spec 043)', () => {
     const ctx = {
       self,
       URL,
-      caches: { open: async () => cache, keys: async () => ['dsh-shell-v5', 'dsh-shell-v6'], delete: async (n: string) => { deleted.push(n); } },
+      caches: { open: async () => cache, keys: async () => ['dsh-shell-v5', 'dsh-shell-v6', 'dsh-shell-v7', 'dsh-shell-v8'], delete: async (n: string) => { deleted.push(n); } },
       fetch: async (input: unknown) => {
         const url = String(input);
         if (url === '/precache.json') return { ok: true, json: async () => ['/', '/icon.svg'] };
@@ -356,7 +356,7 @@ describe('self-hosted WASM, service worker and CSP (spec 043)', () => {
     let activated: Promise<unknown> | undefined;
     handlers.activate?.({ waitUntil: (p: Promise<unknown>) => { activated = p; } });
     await activated;
-    assert.deepEqual(deleted, ['dsh-shell-v5'], 'v5 is dropped on upgrade');
+    assert.deepEqual(deleted, ['dsh-shell-v5', 'dsh-shell-v6', 'dsh-shell-v7'], 'older shells are dropped on upgrade to v8');
   });
 
   it('the build hard-fails on a missing or altered WASM asset', () => {

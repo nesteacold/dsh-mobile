@@ -165,7 +165,7 @@ describe('spec 049: fixed web session chrome', () => {
     const authoring = readFileSync(path.join(APP, 'src', 'ui', 'components', 'authoring.tsx'), 'utf8');
     assert.match(session, /const chrome = sessionChromePalette\(isWeb, colors\)/);
     assert.match(session, /backgroundColor: isWeb \? chrome\.surface : resolveHeaderBackground\(colors, false\)/);
-    assert.match(session, /style=\{\[type\.subheading, \{ color: chrome\.text \}\]\}/);
+    assert.match(session, /style=\{\[type\.subheading, \{ color: chrome\.text, minWidth: 0 \}\]\}/);
     assert.match(session, /backgroundColor: composer\.surface,/);
     assert.match(session, /color: composer\.text,/);
     assert.match(session, /placeholderTextColor=\{composer\.textMuted\}/);

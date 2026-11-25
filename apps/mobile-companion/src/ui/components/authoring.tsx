@@ -339,6 +339,8 @@ export function ModelPicker(props: {
   visible: boolean;
   items: readonly ModelItem[];
   currentId: string | null;
+  /** Spec 073: the open session's provider, so two catalogs with the same id never share a check. */
+  currentProvider?: string | null;
   state: LoadState;
   onSelect: (model: ModelItem) => void;
   onClose: () => void;
@@ -397,10 +399,11 @@ export function ModelPicker(props: {
                     </Text>
                   )}
                   {group.items.map((item) => {
-                    const active = item.id === props.currentId;
+                    const active = item.id === props.currentId
+                      && (props.currentProvider == null || item.provider == null || item.provider === props.currentProvider);
                     return (
                       <Pressable
-                        key={item.id}
+                        key={`${group.provider ?? ''}:${item.id}`}
                         accessibilityRole="button"
                         accessibilityLabel={item.label}
                         accessibilityState={{ selected: active }}

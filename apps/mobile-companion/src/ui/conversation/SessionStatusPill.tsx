@@ -25,9 +25,14 @@ export interface SessionStatusPillProps {
    * stacking a second pill next to the title.
    */
   plain?: boolean;
+  /** Spec 070: web row gives the dot a fixed 8x8 centred box so its centre matches the words. */
+  centeredDot?: boolean;
+  /** Spec 070A: explicit web-chrome colours; the fixed dark header must not use light theme tokens. */
+  labelColor?: string;
+  mutedLabelColor?: string;
 }
 
-export function SessionStatusPill({ state, label, plain = false }: SessionStatusPillProps) {
+export function SessionStatusPill({ state, label, plain = false, centeredDot = false, labelColor, mutedLabelColor }: SessionStatusPillProps) {
   const theme = useTheme();
   const running = state === 'running';
   const archived = state === 'archived';
@@ -40,11 +45,17 @@ export function SessionStatusPill({ state, label, plain = false }: SessionStatus
         accessibilityRole="text"
         accessibilityLabel={label}
       >
-        <StatusDot kind={running ? 'running' : archived ? 'muted' : 'idle'} />
+        {centeredDot ? (
+          <View style={{ width: 8, height: 8, alignSelf: 'center', justifyContent: 'center', alignItems: 'center' }} testID="session-status-dot">
+            <StatusDot kind={running ? 'running' : archived ? 'muted' : 'idle'} />
+          </View>
+        ) : (
+          <StatusDot kind={running ? 'running' : archived ? 'muted' : 'idle'} />
+        )}
         <Text
           style={[
             theme.type.captionSmall,
-            { color: running ? theme.colors.text : theme.colors.textMuted },
+            { color: running ? (labelColor ?? theme.colors.text) : (mutedLabelColor ?? theme.colors.textMuted) },
           ]}
           numberOfLines={1}
         >

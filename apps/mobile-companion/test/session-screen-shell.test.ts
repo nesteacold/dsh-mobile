@@ -176,7 +176,8 @@ describe('theme discipline (P1-B2)', () => {
   it('reads every visual value from the theme hook', () => {
     // Screen, message row, approval card, prompt send-state line: each renderer asks the theme for its
     // values (the fourth renderer was added with the "đang gửi…" fix).
-    assert.equal(count(source, 'useTheme()'), 5, 'the question card is theme-driven too');
+    // Spec 067: the attachment-chip renderer is theme-driven too.
+    assert.equal(count(source, 'useTheme()'), 6, 'the question card and image chips are theme-driven');
     for (const token of ['colors.', 'type.', 'space.', 'radius.']) {
       assert.ok(count(source, token) > 5, `${token} is used throughout instead of raw numbers/colours`);
     }
@@ -198,7 +199,8 @@ describe('narrow header layout (three zones)', () => {
     assert.match(source, /headerTitles: \{ flex: 1, minWidth: 0 \}/);
     assert.match(source, /headerActions: \{ flexDirection: 'row', alignItems: 'center', flexShrink: 0 \}/);
     assert.match(source, /subline: \{ flexDirection: 'row', alignItems: 'center', minWidth: 0 \}/);
-    assert.match(source, /headerChip: \{ maxWidth: 132, flexShrink: 1, overflow: 'hidden' \}/);
+    // Spec 057: no header chip style — the shield is the only permission control.
+    assert.equal(source.includes('headerChip'), false);
     assert.match(source, /ellipsizeMode="tail"/);
     assert.match(source, /numberOfLines=\{1\}/);
   });
