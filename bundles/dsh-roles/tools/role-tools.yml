@@ -13,7 +13,7 @@
     provider: spawn
     toolName: beastcore
     agentPreset: beastcore
-    agentOptions: { provider: r9-commandcode, model: cc/claude-opus-5-5 }
+    agentOptions: { provider: r9-commandcode, model: cc/claude-fable-5-2 }
 - id: tool-scout
   name: '@deepseek-ai/dsh-tool-subagent'
   config:

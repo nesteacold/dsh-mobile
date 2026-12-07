@@ -58,7 +58,7 @@ process.exit(r.ok ? 0 : 1);`
   return result === 'ok'
 }
 
-function load({ locale = 'en-US', status, devices = [], remotes = [], pending, fail = {}, sessions, listenFailure, controlPersists, uploads, menu = false, source: sourceText = source } = {}) {
+function load({ locale = 'en-US', status, devices = [], remotes = [], pending, fail = {}, sessions, listenFailure, controlPersists, uploads, menu = false, selfUpdatePreserved, source: sourceText = source } = {}) {
   let api
   const calls = []
   const state = {
@@ -186,7 +186,9 @@ function load({ locale = 'en-US', status, devices = [], remotes = [], pending, f
       return reply({ remote: 'https://github.com/nesteacold/dsh-mobile.git', branch: 'main', head: 'b'.repeat(40),
         current: {}, latest: { tag: 'v0.3.0', signature: 'unsigned', plugins: [], notes: ['feat: x'] }, upToDate: false })
     }
-    if (route === '/devices/self-update/update' && options.method === 'POST') return reply({ updated: true, tag: 'v0.3.0' })
+    if (route === '/devices/self-update/update' && options.method === 'POST') {
+      return reply({ updated: true, tag: 'v0.3.0', ...(selfUpdatePreserved ? { preserved: selfUpdatePreserved } : {}) })
+    }
     if (/^\/devices\/remotes\/[^/]+\/connect$/.test(route) && options.method === 'POST') {
       if (state.connectGate) await state.connectGate
       if (state.connectFailure) {
@@ -435,6 +437,33 @@ await check('spec 027: both self-update POSTs carry the client marker and JSON, 
   assert.deepEqual(posts[1].body, { tag: 'v0.3.0' })
 })
 
+await check('self-update: a stash of local changes is announced with its sha (en + vi), and a clean update shows none', async () => {
+  const sha = 'd'.repeat(40)
+  for (const locale of ['en-US', 'vi']) {
+    const lang = locale === 'vi' ? 'vi' : 'en'
+    const ui = load({ locale, selfUpdatePreserved: { stash: sha, message: 'dsh-self-update before v0.3.0 t', restore: 'git stash list / git stash apply ' + sha } })
+    const { SelfUpdate, DICT } = ui.api.testing
+    const page = await mount(React.createElement(SelfUpdate))
+    await click(button(page, DICT[lang].updCheck))
+    await flush()
+    await click(button(page, DICT[lang].updUpdate))
+    await flush()
+    const shown = text(page)
+    assert.ok(shown.includes(DICT[lang].updPreserved.replace('{sha}', sha.slice(0, 12))), `${lang}: names the stash`)
+    assert.ok(shown.includes(DICT[lang].updPreservedRestore.replace('{sha}', sha)), `${lang}: says how to get it back`)
+    assert.ok(shown.includes('git stash apply ' + sha), `${lang}: the restore command carries the full sha`)
+    assert.equal(find(page, (node) => node.props && node.props['data-testid'] === 'self-update-preserved').length, 1)
+  }
+  const clean = load()
+  const { SelfUpdate: Clean, DICT: D } = clean.api.testing
+  const cleanPage = await mount(React.createElement(Clean))
+  await click(button(cleanPage, D.en.updCheck))
+  await flush()
+  await click(button(cleanPage, D.en.updUpdate))
+  await flush()
+  assert.equal(find(cleanPage, (node) => node.props && node.props['data-testid'] === 'self-update-preserved').length, 0,
+    'no local changes were saved: nothing is announced')
+})
 await check('sidebar row: a `sidebar.panellist` entry directly below Repo Wiki, labelled in both languages', async () => {
   const ui = load({ locale: 'vi' })
   const row = ui.registered.find((entry) => entry.meta.name === 'sidebar.panellist')

@@ -417,6 +417,8 @@ window.__ModuleLoader__.load({
         updConfirm: 'Update the plugins to {tag}? Only a fast-forward merge is applied; DSH is not restarted.',
         updDone: 'Restart DSH to load {tag}.', updRollback: 'To roll back, the previous commit was {head}.',
         updBlocked: 'Update not possible', updSignature: 'Signature', updEngines: 'DSH compatibility',
+        updPreserved: 'Your local changes were saved to a git stash ({sha}) before updating. They were not re-applied.',
+        updPreservedRestore: 'To get them back: git stash list, then git stash apply {sha}',
       },      vi: {
         title: 'Thiết bị',
         subtitle: 'Kết nối tới một DSH Host trên máy khác, hoặc cho máy khác kết nối vào máy này.',
@@ -760,6 +762,8 @@ window.__ModuleLoader__.load({
         updConfirm: 'Cập nhật plugin lên {tag}? Chỉ áp dụng merge fast-forward; DSH không tự khởi động lại.',
         updDone: 'Khởi động lại DSH để nạp {tag}.', updRollback: 'Để quay lại, commit trước đó là {head}.',
         updBlocked: 'Không thể cập nhật', updSignature: 'Chữ ký', updEngines: 'Tương thích DSH',
+        updPreserved: 'Các thay đổi cục bộ của bạn đã được lưu vào git stash ({sha}) trước khi cập nhật. Chúng chưa được áp dụng lại.',
+        updPreservedRestore: 'Để lấy lại: git stash list, rồi git stash apply {sha}',
       },    }
     let hostLanguage = ''
     const listeners = new Set()
@@ -4434,6 +4438,11 @@ window.__ModuleLoader__.load({
         done && done.updated ? h('div', { className: 'dshdev-card', role: 'status' },
           h('strong', null, fill('updDone', { tag: done.tag })),
           h('div', null, fill('updRollback', { head: done.previousHead })),
+          // The owner's uncommitted tracked changes were saved before the merge and are NOT
+          // re-applied (they could conflict with the release): say where they are.
+          done.preserved ? h('div', { 'data-testid': 'self-update-preserved' },
+            h('div', null, fill('updPreserved', { sha: String(done.preserved.stash).slice(0, 12) })),
+            h('code', null, fill('updPreservedRestore', { sha: done.preserved.stash }))) : null,
           (done.npm || []).map((n) => h('pre', { key: n.dir, style: { whiteSpace: 'pre-wrap' } }, n.dir + ': ' + n.tail))) : null)
     }
 

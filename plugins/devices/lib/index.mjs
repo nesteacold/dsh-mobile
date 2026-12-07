@@ -1024,7 +1024,7 @@ export const plugin = {
     const selfUpdater = options.selfUpdate === false ? null : (() => {
       const root = options.selfUpdateRoot ?? defaultRepoRoot()
       return createSelfUpdater({ git: options.selfUpdateGit ?? createGitRunner({ cwd: root }),
-        dshVersion: resolveDshRuntimeVersion(), npmCi: createNpmCi({ cwd: root }) })
+        dshVersion: resolveDshRuntimeVersion(), npmCi: createNpmCi({ cwd: root }), log })
     })()
 
     const handler = async (req, res) => {

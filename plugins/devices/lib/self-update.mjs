@@ -3,12 +3,16 @@
 // Only these git subcommands are ever run: fetch, for-each-ref, log, merge-base,
 // status, merge --ff-only, plus read-only show <ref>:<plugin>/package.json
 // (engines.dsh at the tag) and optional verify-tag (both named by the spec).
+// A dirty tracked tree is preserved, never refused and never discarded: `stash push`
+// (tracked files only, no -u) saves it, `rev-parse stash@{0}` records the commit, and
+// `stash pop` puts it back only when the merge (or anything after the stash) fails.
+// On success the stash is left in place for the owner to apply (it could conflict).
 // Release tags are fetched into a private remote-tracking namespace, never
 // refs/tags/*: a force-moved upstream tag can then be fetched without clobbering
 // the owner's own tags. The public result keeps the plain vX.Y.Z tag; every git
 // read resolves the private ref instead.
-// Fixed argv (no shell), a timeout, GIT_TERMINAL_PROMPT=0. Never reset/stash/
-// checkout/clean/force; never restarts DSH; never reads credentials.
+// Fixed argv (no shell), a timeout, GIT_TERMINAL_PROMPT=0. Never reset/checkout/
+// clean/force; never restarts DSH; never reads credentials.
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -99,9 +103,10 @@ export function defaultRepoRoot() {
 
 /**
  * @param {{ git: (args: string[]) => Promise<string>, dshVersion?: string,
- *   npmCi?: (dir: string) => Promise<{dir:string, ok:boolean, tail:string}> }} deps
+ *   npmCi?: (dir: string) => Promise<{dir:string, ok:boolean, tail:string}>,
+ *   log?: (line: string) => void }} deps
  */
-export function createSelfUpdater({ git, dshVersion, npmCi = null, verifySignatures = false }) {
+export function createSelfUpdater({ git, dshVersion, npmCi = null, verifySignatures = false, log = () => {} }) {
   let busy = false
   let lastCheck = null
   let previousHead = null
@@ -175,8 +180,8 @@ export function createSelfUpdater({ git, dshVersion, npmCi = null, verifySignatu
       if (!info.latest) throw new SelfUpdateError('no-tags', 'no release tag on origin')
       if (expectedTag && expectedTag !== info.latest.tag) throw new SelfUpdateError('stale', 'a newer release appeared; check again')
       if (info.upToDate) return { updated: false, tag: info.latest.tag, message: 'already up to date' }
-      const dirty = (await git(['status', '--porcelain', '--untracked-files=no'])).trim()
-      if (dirty) throw new SelfUpdateError('dirty', 'the working tree has uncommitted changes')
+      // Every refusal below runs BEFORE anything is stashed, so a refused update
+      // never touches the working tree.
       if (!info.latest.fastForward) throw new SelfUpdateError('not-ff', 'HEAD is not an ancestor of the release tag')
       if (!info.dshVersion) throw new SelfUpdateError('dsh-version-unknown', 'the running DSH version is unknown')
       const reject = info.latest.plugins.find((p) => p.accepts !== true)
@@ -187,8 +192,48 @@ export function createSelfUpdater({ git, dshVersion, npmCi = null, verifySignatu
       const ref = privateTagRef(info.latest.tag)
       const changed = (await git(['log', '--format=', '--name-only', `HEAD..${ref}`]))
         .split('\n').map((s) => s.trim()).filter(Boolean)
-      await git(['merge', '--ff-only', ref])
+      // Anything after the stash that fails puts the owner's changes back (logged),
+      // then the original error is rethrown. `stash pop` itself failing (a conflict
+      // cannot happen on the unchanged HEAD, but a git error can) leaves the stash
+      // in the list and is reported with the sha so nothing is lost.
+      async function restoreStash(cause) {
+        try {
+          await git(['stash', 'pop'])
+          log(`self-update: ${cause?.code ?? 'error'} after stashing local changes; stash popped`)
+        } catch (popError) {
+          log(`self-update: stash pop failed after ${cause?.code ?? 'error'}: ${popError?.message ?? popError}`)
+          if (cause && typeof cause === 'object') {
+            cause.message = `${cause.message} (local changes are still in git stash; run: git stash list)`
+          }
+        }
+      }
+      const dirty = (await git(['status', '--porcelain', '--untracked-files=no'])).trim()
+      let preserved = null
+      if (dirty) {
+        // Tracked files only (no -u): untracked files never block a fast-forward
+        // merge of tracked paths the release does not add, and are never touched.
+        const message = `dsh-self-update before ${info.latest.tag} ${new Date().toISOString()}`
+        await git(['stash', 'push', '-m', message])
+        let sha
+        try {
+          sha = (await git(['rev-parse', 'stash@{0}'])).trim()
+          if (!/^[0-9a-f]{40}$/.test(sha)) throw new SelfUpdateError('git-failed', 'git stash did not record a stash commit')
+        } catch (error) {
+          await restoreStash(error)
+          throw error
+        }
+        preserved = { stash: sha, message, restore: `git stash list / git stash apply ${sha}` }
+      }
+      try {
+        await git(['merge', '--ff-only', ref])
+      } catch (error) {
+        // HEAD did not move, so the stash applies back onto exactly what it was taken from.
+        if (preserved) await restoreStash(error)
+        throw error
+      }
       previousHead = before
+      // Past the merge the new HEAD is final: the stash is no longer popped (it could
+      // conflict with the release) and stays listed for the owner.
       const npm = []
       if (npmCi) {
         for (const lock of LOCKFILES) if (changed.includes(lock)) npm.push(await npmCi(path.posix.dirname(lock)))
@@ -196,7 +241,8 @@ export function createSelfUpdater({ git, dshVersion, npmCi = null, verifySignatu
       const version = info.latest.tag.replace(/^v/, '')
       return { updated: true, tag: info.latest.tag, previousHead: before, npm,
         message: `Restart DSH to load v${version}`,
-        rollback: `previous commit ${before} (roll back manually; no destructive git is run here)` }
+        rollback: `previous commit ${before} (roll back manually; no destructive git is run here)`,
+        ...(preserved ? { preserved } : {}) }
     })
   }
 
@@ -208,6 +254,7 @@ export function createSelfUpdater({ git, dshVersion, npmCi = null, verifySignatu
 
 export default createSelfUpdater
 
+// `dirty` is no longer raised (a dirty tree is stashed), but an older client may still map it.
 const STATUS = { busy: 409, dirty: 409, 'not-ff': 409, 'engines-mismatch': 409, stale: 409,
   'dsh-version-unknown': 409, 'no-tags': 404, timeout: 504, 'git-failed': 502 }
 

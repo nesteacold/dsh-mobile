@@ -5,16 +5,26 @@ import { createSelfUpdater, satisfies, compareSemver, SelfUpdateError, handleSel
 
 const HEAD = 'a'.repeat(40)
 const TAGC = 'b'.repeat(40)
-const ALLOWED = new Set(['fetch', 'for-each-ref', 'log', 'merge-base', 'status', 'merge', 'show', 'verify-tag'])
+const STASH = 'c'.repeat(40)
+const ALLOWED = new Set(['fetch', 'for-each-ref', 'log', 'merge-base', 'status', 'merge', 'show', 'verify-tag', 'stash', 'rev-parse'])
 const MAIN_REF = 'refs/remotes/origin/main'
 
 function fakeGit({ tags = ['v0.1.0', 'v0.2.0', 'v0.10.0-rc.1', 'nope'], dirty = false, ff = true,
-  engines = '>=0.2.2-rc.3 <0.3.0-0', hang = false, changed = '' } = {}) {
+  engines = '>=0.2.2-rc.3 <0.3.0-0', hang = false, changed = '', mergeFails = false, popFails = false } = {}) {
   const calls = []
   const git = async (args) => {
     calls.push(args)
     assert.ok(ALLOWED.has(args[0]), `forbidden git ${args[0]}`)
     if (args[0] === 'merge') assert.deepEqual(args.slice(0, 2), ['merge', '--ff-only'])
+    // Only a tracked-files stash, and only push (save) / pop (restore): never -u/--all,
+    // apply/drop/clear, reset, checkout or clean.
+    if (args[0] === 'stash') {
+      assert.ok(args[1] === 'push' || args[1] === 'pop', `forbidden stash `)
+      if (args[1] === 'push') {
+        assert.ok(!args.some((a) => ['-u', '--include-untracked', '-a', '--all'].includes(a)), 'stash must be tracked-only')
+        assert.equal(args[2], '-m')
+      }
+    }
     if (args[0] === 'fetch') {
       // This checkout already holds an old v0.4.3 tag. A `--tags` fetch of the
       // force-moved upstream tag is rejected with exactly the owner's error.
@@ -48,6 +58,9 @@ function fakeGit({ tags = ['v0.1.0', 'v0.2.0', 'v0.10.0-rc.1', 'nope'], dirty = 
         return JSON.stringify({ version: tagRef ? '0.10.0-rc.1' : '0.1.0', engines: { dsh: engines } })
       }
       case 'merge-base': if (!ff) throw new SelfUpdateError('git-failed', 'not ancestor'); return ''
+      case 'merge': if (mergeFails) throw new SelfUpdateError('git-failed', 'git merge failed: not possible to fast-forward'); return ''
+      case 'stash': if (args[1] === 'pop' && popFails) throw new SelfUpdateError('git-failed', 'git stash failed: conflict'); return ''
+      case 'rev-parse': assert.deepEqual(args, ['rev-parse', 'stash@{0}']); return STASH + '\n'
       default: return ''
     }
   }
@@ -97,10 +110,62 @@ test('clean + ff updates with merge --ff-only and reports restart', async () => 
   assert.equal(u.status().previousHead, HEAD)
 })
 
-test('dirty tree refused, no merge', async () => {
+test('clean tree: no stash call at all, and no `preserved` in the result', async () => {
+  const { git, calls } = fakeGit()
+  const r = await createSelfUpdater({ git, dshVersion: '0.2.2-rc.3' }).update()
+  assert.equal(r.updated, true)
+  assert.ok(!calls.some((c) => c[0] === 'stash' || c[0] === 'rev-parse'), 'a clean tree is never stashed')
+  assert.equal(r.preserved, undefined)
+})
+
+test('dirty tree: saved with a tracked-only stash, then ff-only merge; the stash is NOT applied back', async () => {
   const { git, calls } = fakeGit({ dirty: true })
-  await assert.rejects(createSelfUpdater({ git, dshVersion: '0.2.2-rc.3' }).update(), { code: 'dirty' })
-  assert.ok(!calls.some((c) => c[0] === 'merge'))
+  const lines = []
+  const r = await createSelfUpdater({ git, dshVersion: '0.2.2-rc.3', log: (l) => lines.push(l) }).update('v0.10.0-rc.1')
+  assert.equal(r.updated, true)
+  const order = calls.map((c) => (c[0] === 'stash' ? `stash ${c[1]}` : c[0]))
+  const push = order.indexOf('stash push')
+  assert.ok(push > -1, 'the dirty tree was stashed')
+  assert.ok(order.indexOf('rev-parse') > push, 'the stash commit is recorded after the push')
+  assert.ok(order.lastIndexOf('merge') > order.indexOf('rev-parse'), 'the merge runs after the stash')
+  assert.ok(!order.includes('stash pop'), 'a successful update never auto-applies the stash')
+  const stash = calls.find((c) => c[0] === 'stash')
+  assert.match(stash[3], /^dsh-self-update before v0\.10\.0-rc\.1 \d{4}-\d\d-\d\dT[\d:.]+Z$/)
+  assert.deepEqual(stash.slice(0, 3), ['stash', 'push', '-m'])
+  assert.deepEqual(r.preserved, { stash: STASH, message: stash[3], restore: `git stash list / git stash apply ${STASH}` })
+  assert.deepEqual(lines, [])
+})
+
+test('dirty tree + merge fails: the stash is popped (logged) and the merge error is rethrown', async () => {
+  const { git, calls } = fakeGit({ dirty: true, mergeFails: true })
+  const lines = []
+  const u = createSelfUpdater({ git, dshVersion: '0.2.2-rc.3', log: (l) => lines.push(l) })
+  await assert.rejects(u.update(), { code: 'git-failed', message: /not possible to fast-forward/ })
+  const order = calls.map((c) => (c[0] === 'stash' ? `stash ${c[1]}` : c[0]))
+  assert.deepEqual(order.filter((x) => x.startsWith('stash')), ['stash push', 'stash pop'])
+  assert.ok(order.lastIndexOf('stash pop') > order.lastIndexOf('merge'), 'popped after the failed merge')
+  assert.equal(lines.length, 1)
+  assert.match(lines[0], /stash popped/)
+  assert.equal(u.status().previousHead, null, 'a failed merge records no previous head')
+  assert.equal(u.status().busy, false)
+})
+
+test('dirty tree + merge fails + pop fails: the original error is rethrown and points at the stash', async () => {
+  const { git } = fakeGit({ dirty: true, mergeFails: true, popFails: true })
+  const lines = []
+  const u = createSelfUpdater({ git, dshVersion: '0.2.2-rc.3', log: (l) => lines.push(l) })
+  await assert.rejects(u.update(), { code: 'git-failed', message: /fast-forward.*git stash list/ })
+  assert.match(lines[0], /stash pop failed/)
+})
+
+test('a refusal never stashes: non-ff, engines mismatch and stale leave a dirty tree untouched', async () => {
+  for (const [opts, code, tag] of [[{ ff: false }, 'not-ff'], [{ engines: '>=0.3.0 <0.4.0-0' }, 'engines-mismatch'],
+    [{}, 'stale', 'v0.2.0']]) {
+    const { git, calls } = fakeGit({ dirty: true, ...opts })
+    await assert.rejects(createSelfUpdater({ git, dshVersion: '0.2.2-rc.3' }).update(tag), { code })
+    assert.ok(!calls.some((c) => c[0] === 'stash'), `${code}: nothing was stashed`)
+    assert.ok(!calls.some((c) => c[0] === 'merge'))
+  }
 })
 
 test('non-ff refused', async () => {

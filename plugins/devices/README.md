@@ -250,9 +250,13 @@ package name, so the updater is not hidden when the Plugin Manager opens the Dev
 the bundle). It reads the linked checkout — branch, HEAD,
 `git fetch --tags origin` — and shows the highest `v*` release, its notes and each plugin's
 `engines.dsh` at that tag. **Update** asks first, then applies `git merge --ff-only <tag>` plus
-`npm ci --ignore-scripts` only when a lockfile changed; it never resets, stashes, checks out or
-restarts DSH. Dirty tree, non-fast-forward, a rejecting `engines.dsh` and a stale tag are refused
-with their own codes. `GET /devices/self-update` reports `{ busy, lastCheck, previousHead }`.
+`npm ci --ignore-scripts` only when a lockfile changed; it never resets, checks out, cleans or
+restarts DSH. A dirty tree no longer blocks it: uncommitted changes to tracked files are saved with
+`git stash push -m "dsh-self-update before <tag> <time>"` (no `-u`; untracked files are never touched)
+and the stash commit sha is returned as `preserved: { stash, message, restore }` and shown on the
+result panel. The stash is **not** re-applied on success (it could conflict with the release); if the
+merge fails, `git stash pop` puts the changes back and the error is rethrown. Non-fast-forward, a
+rejecting `engines.dsh` and a stale tag are refused with their own codes, before anything is stashed. `GET /devices/self-update` reports `{ busy, lastCheck, previousHead }`.
 
 - **Same-origin, with one shell-shaped exception.** The writes sit behind the loopback + same-origin
   guards every `/devices` route uses. A **present** `Origin` must be this Host's — cross-site,
