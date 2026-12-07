@@ -19,7 +19,7 @@ function requireArray(value, endpoint) {
 }
 
 // 适配基线，仅用于上游契约测试，不作为运行时版本上报。
-export const DSH_VERSION = '0.2.2-rc.3'
+export const DSH_VERSION = '0.2.3-alpha.4'
 export const SESSION_FORMAT_VERSION = 4
 
 export function readHistoryRecords(records) {
@@ -227,10 +227,30 @@ export function createDshHostAdapter(typertGateway, peer, connection, options = 
     }
   }
 
-  const modelCatalog = async (signal) => requireRecord(
-    await invoke('session', 'modelCatalog', {}, signal),
-    'session/modelCatalog',
-  )
+  // DSH 0.2.3-alpha.4 renamed `session/modelCatalog` to `models/catalog` (same
+  // shape). The new name is asked first; a Host that exports no such method (alpha.2)
+  // answers `gateway/invocation-unavailable`, and only that refusal falls back.
+  // The endpoint that worked is remembered so later calls skip the failing probe.
+  let catalogEndpoint = null
+  const catalogUnavailable = (error) => error?.code === 'gateway/invocation-unavailable'
+    || (typeof error?.message === 'string' && error.message.includes('no active Remote method'))
+  const modelCatalog = async (signal) => {
+    const order = catalogEndpoint === 'session/modelCatalog'
+      ? [['session', 'modelCatalog'], ['models', 'catalog']]
+      : [['models', 'catalog'], ['session', 'modelCatalog']]
+    for (let index = 0; index < order.length; index += 1) {
+      const [namespace, method] = order[index]
+      try {
+        const catalog = requireRecord(await invoke(namespace, method, {}, signal), `${namespace}/${method}`)
+        catalogEndpoint = `${namespace}/${method}`
+        return catalog
+      } catch (error) {
+        if (index < order.length - 1 && catalogUnavailable(error)) continue
+        throw error
+      }
+    }
+    throw new Error('models/catalog is unavailable')
+  }
 
   // 新版 Host 接受完整图片引用。旧移动协议仍由会话历史决定可读取的附件。
   const attachment = async (payload, signal) => {
@@ -460,9 +480,9 @@ export function createDshHostAdapter(typertGateway, peer, connection, options = 
         return {
           current,
           routable: typeof current?.provider === 'string'
-            && requireArray(catalog.routableProviders, 'session/modelCatalog routableProviders').includes(current.provider),
-          groups: requireArray(catalog.groups, 'session/modelCatalog groups'),
-          failures: requireArray(catalog.failures, 'session/modelCatalog failures'),
+            && requireArray(catalog.routableProviders, 'model catalog routableProviders').includes(current.provider),
+          groups: requireArray(catalog.groups, 'model catalog groups'),
+          failures: requireArray(catalog.failures, 'model catalog failures'),
         }
       },
     },

@@ -66,6 +66,8 @@ function fakeHost(hostCalls, workspaceRows, sessionRows, options = {}) {
       record('invoke', request)
       const { namespace, method } = request
       if (namespace === 'session' && method === 'list') return { items: sessionRows ?? [{ sessionId: 's1' }] }
+      // An alpha.2 Host exports no `models/catalog`: the adapter must fall back.
+      if (namespace === 'models' && method === 'catalog') throw Object.assign(new Error('typert gateway: models/catalog: no active Remote method exports this endpoint'), { code: 'gateway/invocation-unavailable' })
       if (namespace === 'session' && method === 'modelCatalog') {
         return { default: { provider: 'p', model: 'm' }, routableProviders: ['p'], groups: [], failures: [] }
       }

@@ -69,6 +69,11 @@ function createFakeRemote(hostId, hostName, options = {}) {
     async call(endpoint, args, callOptions) {
       calls.push({ endpoint, args: clone(args), options: callOptions })
       const reply = options.replies?.[endpoint]
+      // A Host on DSH 0.2.3-alpha.2 exports no `models/catalog`: unless a test configures
+      // it, the fake refuses it exactly like that Host so the router falls back.
+      if (endpoint === 'models/catalog' && reply === undefined) {
+        throw Object.assign(new Error('typert gateway: models/catalog: no active Remote method exports this endpoint'), { code: 'gateway/invocation-unavailable' })
+      }
       if (reply instanceof Error) throw reply
       return typeof reply === 'function' ? reply(args) : clone(reply) ?? {}
     },
@@ -363,7 +368,7 @@ test('install wraps both carrier methods and keeps the rc.1 arity the bridge pro
   assert.equal(harness.status.reason, null)
   assert.equal(harness.gateway.openWireStream.length, 7, 'openWireStream arity survives the wrap')
   assert.equal(harness.gateway.dispatchRpc.length, 4)
-  assert.deepEqual(harness.status.merged, ['session/list', 'workspace/follow', 'session/modelCatalog'])
+  assert.deepEqual(harness.status.merged, ['session/list', 'workspace/follow', 'models/catalog', 'session/modelCatalog'])
   assert.deepEqual(harness.status.hosts, [{ hostId: 'hostB', hostName: 'Host B', online: true }])
   harness.router.uninstall()
 })
@@ -894,7 +899,7 @@ test('an unknown status reloads the list once: added carries the tagged row befo
     assert.deepEqual(first.value, { type: 'emit', event: 'api-session/status', args: ['h:hostB:new-session', true] })
 
     await waitUntil(() => listCalls(hostB).length === 1, 'the debounced session/list call')
-    assert.deepEqual(listCalls(hostB)[0].args, {}, 'the carrier takes the same bare args object as #mergeSessionList')
+    assert.deepEqual(listCalls(hostB)[0].args, { _request: {} }, 'the refresh carries the strict _request shape #mergeSessionList sends')
     assertNoNamespacedId(hostB)
 
     const added = await nextFrame(iterator, 'added row')
@@ -905,6 +910,38 @@ test('an unknown status reloads the list once: added carries the tagged row befo
     assert.deepEqual(row, session('h:hostB:new-session', 300), 'every other field survives ingress')
     const repeated = await nextFrame(iterator, 'status after added')
     assert.deepEqual(repeated.value, first.value, 'the status is republished after the row exists')
+    harness.router.uninstall()
+  } finally {
+    control.abort()
+    await iterator.return()
+  }
+})
+
+const isPlainObject = (value) => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const prototype = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+test('a session/list refresh uses the strict _request shape the Host validates', async () => {
+  // The real SessionController refuses a bare `{}` as `gateway/arguments-invalid`;
+  // reject it here too so a regression to the old call shape cannot pass.
+  const strictReply = (args) => {
+    assert.ok(isPlainObject(args?._request), `session/list must carry a plain _request: ${JSON.stringify(args)}`)
+    return { items: [session('strict-session', 500)] }
+  }
+  const hostB = createFakeRemote('hostB', 'Host B', { replies: { 'session/list': strictReply } })
+  const pushed = attachPusher(hostB)
+  const harness = createHarness({ remotes: [hostB] })
+  const { control, iterator } = await openEventsStream(harness)
+  try {
+    pushed.emit('sessionStatus', { kind: 'session-status', sessionId: 'strict-session', running: true })
+    assert.equal((await nextFrame(iterator, 'first status')).value.event, 'api-session/status')
+    await waitUntil(() => listCalls(hostB).length === 1, 'the debounced session/list call')
+    assert.deepEqual(listCalls(hostB)[0].args, { _request: {} })
+    const added = await nextFrame(iterator, 'added row')
+    assert.equal(added.value.args[0].sessionId, 'h:hostB:strict-session', 'the strict Host accepted the refresh')
+    assert.ok(!harness.logs.some((line) => line.includes('session/list refresh from hostB failed')), JSON.stringify(harness.logs))
     harness.router.uninstall()
   } finally {
     control.abort()
@@ -1834,6 +1871,23 @@ test('session/list concatenates Local and every host, newest activity first', as
   assertNoNamespacedId(hostB)
 })
 
+test('session/list drops a cursor nested in _request without mutating the caller payload', async () => {
+  const hostB = createFakeRemote('hostB', 'Host B', { replies: { 'session/list': { items: [session('sb1', 200)] } } })
+  const harness = createHarness({
+    remotes: [hostB],
+    dispatchRpc: (endpoint) => (endpoint === 'session/list'
+      ? { ok: true, value: { items: [session('local', 100)] } }
+      : { ok: true, value: {} }),
+  })
+  const payload = { args: { _request: { cursor: 'p2' }, [HOST_HINT]: 'hostB' } }
+  const answer = await harness.gateway.dispatchRpc('session/list', payload, undefined, {})
+  assert.equal(answer.ok, true)
+  assert.deepEqual(hostB.calls[0].args, { _request: {} }, 'the nested cursor is stripped before the Host sees it')
+  assert.deepEqual(payload.args._request, { cursor: 'p2' }, 'the caller object is not mutated')
+  assert.deepEqual(harness.localCalls[0].payload.args, { _request: {} }, 'Local gets the same stripped request')
+  harness.router.uninstall()
+})
+
 test('a remote session row loses cwd, so the native "Show in folder" item stays disabled', async () => {
   // The reveal item is enabled by the row's `cwd` and hands that path to THIS
   // machine's file manager (`ctx.sessions.list.getSnapshot().byId[sessionId]?.cwd`
@@ -2104,6 +2158,113 @@ test('a broken Local catalog is returned as-is: no host is asked, nothing is pap
   assert.equal(hostB.calls.length, 0, 'a Local failure is the answer; no host is asked')
 })
 
+// -- merge: models/catalog (DSH 0.2.3-alpha.4 renamed session/modelCatalog) ----
+//
+// An alpha.4 controller asks the picker's catalog under `models/catalog`; a remote
+// Host still on alpha.2 exports only `session/modelCatalog`. Both names are merged,
+// Local is asked with the name the picker used, and a remote is asked the new name
+// first, falling back (only on "not exported") to the old one.
+
+const noRemoteMethod = (endpoint) => Object.assign(
+  new Error(`typert gateway: ${endpoint}: no active Remote method exports this endpoint`),
+  { code: 'gateway/invocation-unavailable' })
+const localCatalogFor = (name, groups) => (endpoint) => (endpoint === name
+  ? { ok: true, value: catalog(groups) }
+  : { ok: true, value: {} })
+
+test('models/catalog is merged: Local is asked under the picker\'s name, an alpha.4 host under the new one', async () => {
+  const hostB = createFakeRemote('hostB', 'Host B', { replies: {
+    'models/catalog': catalog([providerGroup('r9-fallback', 'R9 Fallback', ['ds41-cmc-ccsonnet'])]),
+    'session/modelCatalog': noRemoteMethod('session/modelCatalog'),
+  } })
+  const harness = createHarness({
+    remotes: [hostB],
+    dispatchRpc: localCatalogFor('models/catalog', [providerGroup('deepseek-official', 'DeepSeek', ['deepseek-chat'])]),
+  })
+  const answer = await harness.gateway.dispatchRpc('models/catalog', { args: {} }, undefined, {})
+  assert.equal(answer.ok, true, JSON.stringify(answer))
+  assert.deepEqual(answer.value.groups.map((group) => group.id), ['deepseek-official', 'r9-fallback@hostB'])
+  assert.deepEqual(answer.value.routableProviders, ['deepseek-official', 'r9-fallback@hostB'])
+  assert.deepEqual(harness.localCalls.map((call) => call.endpoint), ['models/catalog'],
+    'Local is asked with the endpoint the picker called')
+  assert.deepEqual(hostB.calls.map((call) => call.endpoint), ['models/catalog'], 'the alpha.4 host answers the new name at once')
+  assertNoNamespacedId(hostB)
+})
+
+test('a host still on alpha.2 is asked models/catalog, falls back to session/modelCatalog, and is remembered', async () => {
+  const hostB = createFakeRemote('hostB', 'Host B', { replies: {
+    'models/catalog': noRemoteMethod('models/catalog'),
+    'session/modelCatalog': catalog([providerGroup('r9-fallback', 'R9 Fallback', ['ds41-cmc-ccsonnet'])]),
+  } })
+  const harness = createHarness({
+    remotes: [hostB],
+    dispatchRpc: localCatalogFor('models/catalog', [providerGroup('deepseek-official', 'DeepSeek', ['deepseek-chat'])]),
+  })
+  const first = await harness.gateway.dispatchRpc('models/catalog', { args: {} }, undefined, {})
+  assert.deepEqual(first.value.groups.map((group) => group.id), ['deepseek-official', 'r9-fallback@hostB'])
+  assert.deepEqual(hostB.calls.map((call) => call.endpoint), ['models/catalog', 'session/modelCatalog'])
+  assert.equal(harness.router.status().hosts.find((host) => host.hostId === 'hostB').error, undefined,
+    'a version gap is not shown as a host failure')
+  // Remembered per host: the next load goes straight to the name that worked.
+  const second = await harness.gateway.dispatchRpc('models/catalog', { args: {} }, undefined, {})
+  assert.deepEqual(second.value.groups.map((group) => group.id), ['deepseek-official', 'r9-fallback@hostB'])
+  assert.deepEqual(hostB.calls.map((call) => call.endpoint),
+    ['models/catalog', 'session/modelCatalog', 'session/modelCatalog'])
+})
+
+test('the fallback is chosen per host, and the message alone ("no active Remote method") also triggers it', async () => {
+  const hostB = createFakeRemote('hostB', 'Host B', { replies: {
+    'models/catalog': catalog([providerGroup('only-on-b', 'B', ['m'])]),
+  } })
+  const hostC = createFakeRemote('hostC', 'Host C', { replies: {
+    'models/catalog': Object.assign(new Error('typert gateway: no active Remote method exports this endpoint'), { code: 'internal' }),
+    'session/modelCatalog': catalog([providerGroup('only-on-c', 'C', ['m'])]),
+  } })
+  const harness = createHarness({
+    remotes: [hostB, hostC],
+    // A picker on the old name (alpha.2 controller) still reaches the same merge.
+    dispatchRpc: localCatalogFor('session/modelCatalog', [providerGroup('deepseek-official', 'DeepSeek', ['deepseek-chat'])]),
+  })
+  const answer = await harness.gateway.dispatchRpc('session/modelCatalog', { args: {} }, undefined, {})
+  assert.deepEqual(answer.value.groups.map((group) => group.id), ['deepseek-official', 'only-on-b@hostB', 'only-on-c@hostC'])
+  assert.deepEqual(harness.localCalls.map((call) => call.endpoint), ['session/modelCatalog'])
+  assert.deepEqual(hostB.calls.map((call) => call.endpoint), ['models/catalog'])
+  assert.deepEqual(hostC.calls.map((call) => call.endpoint), ['models/catalog', 'session/modelCatalog'])
+})
+
+test('only "not exported" falls back: any other refusal keeps the retry, the log and the host error', async () => {
+  const hostB = createFakeRemote('hostB', 'Host B', { replies: {
+    'models/catalog': Object.assign(new Error('no catalog'), { code: 'auth/forbidden-scope', scope: 'prompt:send' }),
+    'session/modelCatalog': catalog([providerGroup('must-not-be-asked', 'X', ['m'])]),
+  } })
+  const harness = createHarness({
+    remotes: [hostB],
+    dispatchRpc: localCatalogFor('models/catalog', [providerGroup('deepseek-official', 'DeepSeek', ['deepseek-chat'])]),
+  })
+  const answer = await harness.gateway.dispatchRpc('models/catalog', { args: {} }, undefined, {})
+  assert.deepEqual(answer.value.groups.map((group) => group.id), ['deepseek-official'], 'the failing host contributes nothing')
+  assert.deepEqual(hostB.calls.map((call) => call.endpoint), ['models/catalog', 'models/catalog'],
+    'one retry on the same name, never the old one')
+  const failed = harness.router.status().hosts.find((host) => host.hostId === 'hostB')
+  assert.equal(failed.error.code, 'auth/forbidden-scope')
+  assert.ok(harness.logs.some((line) => line.includes('models/catalog from hostB failed: auth/forbidden-scope')))
+})
+
+test('a host that exports neither name contributes nothing and is reported', async () => {
+  const hostB = createFakeRemote('hostB', 'Host B', { replies: {
+    'models/catalog': noRemoteMethod('models/catalog'),
+    'session/modelCatalog': noRemoteMethod('session/modelCatalog'),
+  } })
+  const harness = createHarness({
+    remotes: [hostB],
+    dispatchRpc: localCatalogFor('models/catalog', [providerGroup('deepseek-official', 'DeepSeek', ['deepseek-chat'])]),
+  })
+  const answer = await harness.gateway.dispatchRpc('models/catalog', { args: {} }, undefined, {})
+  assert.equal(answer.ok, true)
+  assert.deepEqual(answer.value.groups.map((group) => group.id), ['deepseek-official'])
+  assert.equal(harness.router.status().hosts.find((host) => host.hostId === 'hostB').error.code, 'gateway/invocation-unavailable')
+  assert.ok(harness.logs.some((line) => line.includes('session/modelCatalog from hostB failed: gateway/invocation-unavailable')))
+})
 // -- model selection: provider tagging in, tag stripping out ----------------
 //
 // The picker only ever sees merged ids, so `session/selectModel` arrives with the
@@ -3561,7 +3722,10 @@ test('a host whose catalog keeps failing is announced exactly once, then recover
   assert.equal((await ready).value.type, 'ready')
   const short = await harness.gateway.dispatchRpc('session/modelCatalog', { args: {} }, undefined, {})
   assert.deepEqual(short.value.groups.map((group) => group.id), ['deepseek-official'])
-  assert.equal(hostB.calls.length, 2, 'the failing host is asked once, then retried once')
+  // Counted on the endpoint this host exports: each attempt also probes `models/catalog` first
+  // (an alpha.2 host refuses it as not exported), which is not a second attempt.
+  assert.equal(hostB.calls.filter((call) => call.endpoint === 'session/modelCatalog').length, 2,
+    'the failing host is asked once, then retried once')
   // One frame, then quiet: the picker reloading again would find the same short
   // catalog, so a second emit per failure would only cost a round trip.
   assert.deepEqual((await nextFrame(iterator, 'catalog refresh')).value,
@@ -3670,7 +3834,8 @@ test('a Local provider on a new remote session is still refused: repairing the c
   assert.equal(answer.ok, false)
   assert.equal(answer.error.code, 'model/wrong-host')
   assert.equal(answer.error.details.hostId, 'hostB')
-  assert.equal(hostB.calls.length, 1, 'only the catalog call crossed the wire')
+  assert.equal(hostB.calls.filter((call) => call.endpoint !== 'models/catalog').length, 1,
+    'only the catalog call crossed the wire (besides the not-exported probe of the new name)')
   assertNoNamespacedId(hostB)
 })
 
@@ -3714,7 +3879,7 @@ test('GET /devices/remotes exposes the routing status and teardown restores the 
   assert.equal(answer.status, 200)
   assert.equal(answer.json.routing.remote, true)
   assert.equal(answer.json.routing.reason, null)
-  assert.deepEqual(answer.json.routing.merged, ['session/list', 'workspace/follow', 'session/modelCatalog'])
+  assert.deepEqual(answer.json.routing.merged, ['session/list', 'workspace/follow', 'models/catalog', 'session/modelCatalog'])
   assert.equal(harness.gateway.dispatchRpc.length, 4, 'the Host carrier is wrapped while the plugin is mounted')
   mounted.close()
   assert.equal(harness.gateway.dispatchRpc, original, 'plugin teardown uninstalls the wrapper')

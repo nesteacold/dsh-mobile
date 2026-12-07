@@ -94,17 +94,31 @@ const PACKAGE = `${APP}/dsh/node_modules/@deepseek-ai/dsh-client-ui-conversation
 const BUILT = `${PACKAGE}/lib/client.js`
 const APPLY = `${PACKAGE}/src/client/apply.ts`
 const INTAKE = `${PACKAGE}/src/client/skeleton/InputBar.tsx`
-const UPLOAD_CLIENT = `${APP}/dsh/node_modules/@deepseek-ai/dsh-client-file-upload/lib/client.js`
+const UPLOAD_PKG = `${APP}/dsh/node_modules/@deepseek-ai/dsh-client-file-upload`
+// The upload client's own source moved between releases: 0.2.2 ships a built
+// `lib/client.js`; 0.2.3-alpha.2 ships only TypeScript under `src/client/`. Both
+// carry the `remote.fileUploads.upload(` call the contract asserts, so take the
+// first that exists instead of pinning one layout.
+const UPLOAD_CANDIDATES = [`${UPLOAD_PKG}/lib/client.js`, `${UPLOAD_PKG}/src/client/runtime.ts`, `${UPLOAD_PKG}/src/client/index.ts`]
+const UPLOAD_CLIENT = UPLOAD_CANDIDATES.find((p) => fs.existsSync(p)) ?? UPLOAD_CANDIDATES[0]
 const MODULES = `${APP}/dsh/node_modules/@deepseek-ai/dsh-client-modules`
 const TERMINAL_CHUNK = `${APP}/dsh/node_modules/@deepseek-ai/dsh-client-ui-sidebar-terminal/lib/client.terminal.js`
 const installed = () => fs.existsSync(PRELOAD) && fs.existsSync(BUILT) && fs.existsSync(APPLY) && fs.existsSync(INTAKE)
 
-/** DSH's own sources, as the in-page self-test reads them (`lib/client.js servedSourceReader`). */
-const CONTRACT_SOURCES = Object.freeze({
-  'dsh-client-ui-conversation/src/client/skeleton/InputBar.tsx': fs.readFileSync(INTAKE, 'utf8'),
-  'dsh-client-ui-conversation/src/client/apply.ts': fs.readFileSync(APPLY, 'utf8'),
-  'dsh-client-file-upload/lib/client.js': fs.readFileSync(UPLOAD_CLIENT, 'utf8'),
-})
+/**
+ * DSH's own sources, as the in-page self-test reads them (`lib/client.js servedSourceReader`).
+ * Empty when this machine has no installed DSH (or a layout this build lacks): the tests
+ * that read these skip instead of crashing on a file that is not there.
+ */
+const CONTRACT_SOURCES = Object.freeze((() => {
+  const need = [INTAKE, APPLY, UPLOAD_CLIENT]
+  if (!need.every((p) => fs.existsSync(p))) return {}
+  return {
+    'dsh-client-ui-conversation/src/client/skeleton/InputBar.tsx': fs.readFileSync(INTAKE, 'utf8'),
+    'dsh-client-ui-conversation/src/client/apply.ts': fs.readFileSync(APPLY, 'utf8'),
+    'dsh-client-file-upload/lib/client.js': fs.readFileSync(UPLOAD_CLIENT, 'utf8'),
+  }
+})())
 
 const zipFile = () => new File([new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4])], 'bundle.zip', { type: 'application/zip', lastModified: 1700000000000 })
 const imageFile = () => new File([new Uint8Array([137, 80, 78, 71])], 'shot.png', { type: 'image/png' })
@@ -305,7 +319,7 @@ test('a proven remote pick whose list cannot be replaced says replace-failed, ne
   }
 })
 
-test('the installed DSH contract is asserted from disk, and a changed contract is reported as not composed', async () => {
+test('the installed DSH contract is asserted from disk, and a changed contract is reported as not composed', async (t) => {
   const realm = await newRealm()
   // Activation is the install: the page never fetches DSH sources (they are not served), so an
   // unreadable tree cannot disable the feature. The contract is still asserted — in the tests —
@@ -327,7 +341,13 @@ test('the installed DSH contract is asserted from disk, and a changed contract i
     assert.equal(contract[field], false, `${name}: a changed contract is never composed`)
   }
   // The chunk runs in this realm (`runInThisContext`), so one plain object either side:
-  assert.deepEqual({ ...shared.dshContract((relative) => CONTRACT_SOURCES[relative]) }, { composed: true, composer: true, upload: true, read: true })
+  // Only when this machine actually has the installed sources: otherwise every pattern is
+  // unreadable and `read: false` is the honest result (the last assertion below).
+  if (Object.keys(CONTRACT_SOURCES).length === 0) {
+    t.diagnostic('no installed DSH sources on this machine: the composed contract was not re-measured')
+  } else {
+    assert.deepEqual({ ...shared.dshContract((relative) => CONTRACT_SOURCES[relative]) }, { composed: true, composer: true, upload: true, read: true })
+  }
   // Nothing readable: `read: false` is the fact (nothing claimed), and nothing is composed.
   assert.deepEqual({ ...shared.dshContract(() => null) }, { composed: true, composer: true, upload: true, read: false },
     'nothing readable: not measured, so no claim either way')

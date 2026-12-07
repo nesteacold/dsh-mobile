@@ -119,7 +119,9 @@ export const COMPANION_ENDPOINTS = Object.freeze({
   'session/create': Object.freeze({ scope: SCOPE_AUTHOR, resource: 'global' }),
   // Both `models` forms (Host-wide and per-session) read this one catalog;
   // the per-session form also opens `session/follow`, so addressing is enforced.
+  // DSH 0.2.3-alpha.4 renamed it `models/catalog`; an alpha.2 Host still exports the old name.
   'session/modelCatalog': Object.freeze({ scope: SCOPE_AUTHOR, resource: 'global' }),
+  'models/catalog': Object.freeze({ scope: SCOPE_AUTHOR, resource: 'global' }),
   // A session resource, exactly like `session/prompt`: a session the device
   // cannot address is refused by DSH itself, before the Host service runs.
   'session/selectModel': Object.freeze({ scope: SCOPE_AUTHOR, resource: SESSION_RESOURCE_KIND }),

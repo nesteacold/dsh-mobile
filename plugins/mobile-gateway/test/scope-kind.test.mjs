@@ -78,6 +78,8 @@ async function factory(t, config = {}) {
         if (request.namespace === 'session' && request.method === 'cancel') return { accepted: true }
         // Spec 011: the authoring ops are served to a `sessions:author` device, so
         // the fake Host has to answer what their handlers read.
+        // An alpha.2 Host exports no `models/catalog`: the adapter must fall back.
+        if (request.namespace === 'models' && request.method === 'catalog') throw Object.assign(new Error('typert gateway: models/catalog: no active Remote method exports this endpoint'), { code: 'gateway/invocation-unavailable' })
         if (request.namespace === 'session' && request.method === 'modelCatalog') {
           return { default: { provider: 'p', model: 'm' }, routableProviders: ['p'], groups: [], failures: [] }
         }

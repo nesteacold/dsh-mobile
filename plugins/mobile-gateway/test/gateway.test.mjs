@@ -386,16 +386,17 @@ ctx.typertGateway = {
       if (req.method === 'updateQueue') return unwrap(api.sessions.updateQueue)
       if (req.method === 'rename') return unwrap(api.sessions.rename)
       if (req.method === 'selectModel') return unwrap(api.sessions.selectModel)
-      if (req.method === 'modelCatalog') {
-        const catalog = await unwrap(api.sessions.models, {})
-        return {
-          default: ctx.agentDefaultModel.currentSelection(),
-          routableProviders: catalog.groups.map((group) => group.id),
-          groups: catalog.groups,
-          failures: catalog.failures,
-        }
-      }
+      if (req.method === 'modelCatalog') throw Object.assign(new Error('typert gateway: session/modelCatalog: no active Remote method exports this endpoint'), { code: 'gateway/invocation-unavailable' })
       if (req.method === 'canOpenWorkspacePath') return true
+    }
+    if (req.namespace === 'models' && req.method === 'catalog') {
+      const catalog = await unwrap(api.sessions.models, {})
+      return {
+        default: ctx.agentDefaultModel.currentSelection(),
+        routableProviders: catalog.groups.map((group) => group.id),
+        groups: catalog.groups,
+        failures: catalog.failures,
+      }
     }
     if (req.namespace === 'workspace' && req.method === 'create') return unwrap(api.workspace.create)
     if (req.namespace === 'workspace' && req.method === 'archiveSession') return unwrap(api.workspace.archiveSession)

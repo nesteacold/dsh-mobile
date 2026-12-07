@@ -98,7 +98,9 @@ const PROMPT_SEND = [
   // a session action and moved to `sessions:author` (spec 012 FR-007, SESSIONS_AUTHOR
   // below); `session/initializeDefaultModel` writes the Host's GLOBAL default and
   // stays under settings:write (SETTINGS_WRITE below).
-  'session/modelCatalog',
+  // DSH 0.2.3-alpha.4 renamed the catalog to `models/catalog` (same shape); a Host on
+  // alpha.2 exports only `session/modelCatalog`, so both stay allowed.
+  'session/modelCatalog', 'models/catalog',
   'subagents/interruptByParent', 'subagents/prompt',
   'messageFeedback/put', 'messageFeedback/delete',
   'job/kill',

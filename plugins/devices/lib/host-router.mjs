@@ -12,7 +12,8 @@ import crypto from 'node:crypto'
 //    lib/remote-client.mjs) and its result comes back renamed;
 //  - a call with no tagged id stays Local, unless the client passed the host hint
 //    `__dshHost` (needed for global endpoints such as llm/*, which have no id);
-//  - `session/list`, `workspace/follow` and `session/modelCatalog` are merged:
+//  - `session/list`, `workspace/follow` and the model catalog (`models/catalog`,
+//    `session/modelCatalog` before DSH 0.2.3-alpha.4) are merged:
 //    Local plus every connected remote, so the native sidebar shows one list and
 //    the native model picker one catalog (see `#mergeModelCatalog`). A merged
 //    remote Workspace carries its host in the title (`REA_Project · Sigma-DSH`),
@@ -152,7 +153,7 @@ export const ID_FIELDS = Object.freeze({
 })
 
 /** Endpoints the wrapper answers with a merged view instead of routing. */
-export const MERGED_ENDPOINTS = Object.freeze(['session/list', 'workspace/follow', 'session/modelCatalog'])
+export const MERGED_ENDPOINTS = Object.freeze(['session/list', 'workspace/follow', 'models/catalog', 'session/modelCatalog'])
 
 /**
  * The two reorder endpoints and the argument that anchors them. Both take the row
@@ -336,8 +337,17 @@ const MAX_FALLBACK_CONTROL_SEQS = 64
  * open many sessions; without a cap this state would outlive every open stream.
  */
 const MAX_TRACKED_INBOX_STATES = 64
-/** The Host-generation model catalog the native picker loads (it takes no argument). */
-const MODEL_CATALOG_ENDPOINT = 'session/modelCatalog'
+/**
+ * The Host-generation model catalog the native picker loads (it takes no argument).
+ * DSH 0.2.3-alpha.4 renamed it `session/modelCatalog` -> `models/catalog` (same
+ * shape); a Host still on alpha.2 exports only the old name, so both are merged.
+ */
+const MODEL_CATALOG_ENDPOINT = 'models/catalog'
+const LEGACY_MODEL_CATALOG_ENDPOINT = 'session/modelCatalog'
+const MODEL_CATALOG_ENDPOINTS = Object.freeze([MODEL_CATALOG_ENDPOINT, LEGACY_MODEL_CATALOG_ENDPOINT])
+/** Whether a remote refused a call because it exports no such endpoint (a version gap, not a failure). */
+const isEndpointUnavailable = (error) => error?.code === 'gateway/invocation-unavailable'
+  || (typeof error?.message === 'string' && error.message.includes('no active Remote method'))
 /**
  * The longest remote group header the merged catalog passes on. The header is the
  * remote's own provider name plus a label this module mints, and it is the only
@@ -1869,6 +1879,13 @@ export class HostRouter {
    */
   #hostErrors = new Map()
   /**
+   * Which catalog endpoint each host last answered on (`models/catalog` from DSH
+   * 0.2.3-alpha.4, `session/modelCatalog` before it), so a host on the old name is
+   * not asked the new one first on every picker load.
+   * @type {Map<string, string>}
+   */
+  #catalogEndpoints = new Map()
+  /**
    * The last `session/list` rows of each host, kept AFTER they were renamed into that
    * host's namespace.
    *
@@ -2066,6 +2083,7 @@ export class HostRouter {
     this.#inboxStates.clear()
     this.#cards.clear()
     this.#hostErrors.clear()
+    this.#catalogEndpoints.clear()
     this.#hostChangeUnsub?.()
     this.#hostChangeUnsub = null
     for (const timer of this.#replayTimers.values()) clearTimeout(timer)
@@ -2484,7 +2502,7 @@ export class HostRouter {
     if (endpoint === 'session/list' && hostIdsIn(payload).size === 0) return this.#mergeSessionList(payload, signal, peer)
     // The picker loads this one globally (no session id, no host hint), so it is
     // merged for the same reason `session/list` is.
-    if (endpoint === MODEL_CATALOG_ENDPOINT && hostIdsIn(payload).size === 0) return this.#mergeModelCatalog(payload, signal, peer)
+    if (MODEL_CATALOG_ENDPOINTS.includes(endpoint) && hostIdsIn(payload).size === 0) return this.#mergeModelCatalog(endpoint, payload, signal, peer)
     let target
     try {
       // A drag that spans two lists cannot be stored by any one Host (the merged // sidebar draws them as one list; the durable orders are separate). Refused
@@ -2940,6 +2958,12 @@ export class HostRouter {
   async #mergeSessionList(payload, signal, peer) {
     const raw = { ...payloadArgs(payload) }
     delete raw.cursor
+    // `session/list` reads its cursor from `_request`, so that one is dropped too.
+    // Copy the nested object: the caller's payload must survive untouched.
+    if (isPlainObject(raw._request) && Object.hasOwn(raw._request, 'cursor')) {
+      const { cursor: _cursor, ...request } = raw._request
+      raw._request = request
+    }
     const args = withoutHint(raw)
     // The Gateway carrier forwards exactly one `args` field; a client-side hint
     // (or any other top-level key) must not travel with the merged request.
@@ -3152,9 +3176,11 @@ export class HostRouter {
    * that host contributes nothing. An answer that leaves a connected host out is
    * recorded in `#catalogHostKey`, so a picker that caches it is told to reload.
    */
-  async #mergeModelCatalog(payload, signal, peer) {
+  async #mergeModelCatalog(endpoint, payload, signal, peer) {
     const args = withoutHint({ ...payloadArgs(payload) })
-    const local = await this.#localDispatch(MODEL_CATALOG_ENDPOINT, { args }, signal, peer)
+    // Local is asked with the endpoint the picker actually called: that is the name
+    // this DSH exports, whichever generation it is.
+    const local = await this.#localDispatch(endpoint, { args }, signal, peer)
     if (!local || local.ok !== true) return local
     const localValue = isPlainObject(local.value) ? local.value : {}
     const groups = (Array.isArray(localValue.groups) ? localValue.groups : [])
@@ -3209,16 +3235,35 @@ export class HostRouter {
     const pending = asked.get(host.hostId)
     if (pending) return pending
     const attempt = async () => {
+      // The endpoint this host last answered on goes first; a host not seen yet is
+      // asked the current name and falls back to the alpha.2 one when it exports
+      // no such method. Only that "not exported" refusal falls back: any other
+      // error is a real failure and keeps the retry/stale semantics below.
+      const known = this.#catalogEndpoints.get(host.hostId)
+      const order = known === LEGACY_MODEL_CATALOG_ENDPOINT
+        ? [LEGACY_MODEL_CATALOG_ENDPOINT, MODEL_CATALOG_ENDPOINT]
+        : [MODEL_CATALOG_ENDPOINT, LEGACY_MODEL_CATALOG_ENDPOINT]
+      let lastEndpoint = order[0]
       try {
-        const value = await host.connection.call(MODEL_CATALOG_ENDPOINT, args, { signal })
-        // An id that already names a namespace is a leak, never a rename target:
-        // the cursor-context merge performs no rename either.
-        this.#refuseTagged(host.hostId, value, MODEL_CATALOG_ENDPOINT)
-        this.#hostErrors.delete(host.hostId)
-        return { host, value }
+        for (let index = 0; index < order.length; index += 1) {
+          lastEndpoint = order[index]
+          try {
+            const value = await host.connection.call(lastEndpoint, args, { signal })
+            // An id that already names a namespace is a leak, never a rename target:
+            // the cursor-context merge performs no rename either.
+            this.#refuseTagged(host.hostId, value, lastEndpoint)
+            this.#catalogEndpoints.set(host.hostId, lastEndpoint)
+            this.#hostErrors.delete(host.hostId)
+            return { host, value }
+          } catch (error) {
+            if (index < order.length - 1 && isEndpointUnavailable(error)) continue
+            throw error
+          }
+        }
+        return { host, value: null }
       } catch (error) {
         this.#noteHostError(host.hostId, error)
-        this.#log(`session/modelCatalog from ${host.hostId} failed: ${error?.code ?? 'error'}`)
+        this.#log(`${lastEndpoint} from ${host.hostId} failed: ${error?.code ?? 'error'}`)
         return { host, value: null }
       }
     }
@@ -4221,9 +4266,9 @@ export class HostRouter {
       lifetime.signal.addEventListener('abort', abortOnLifetime, { once: true })
       pending.abort = abort
       try {
-        // Same call shape as `#mergeSessionList`: the carrier takes the bare args
-        // object, and a session/list without a hint or cursor sends `{}`.
-        const value = await host.connection.call('session/list', {}, { signal: abort.signal })
+        // DSH's `SessionController.list(_request)` expects `{ _request: {} }`;
+        // a bare `{}` is refused as `gateway/arguments-invalid`.
+        const value = await host.connection.call('session/list', { _request: {} }, { signal: abort.signal })
         if (!isCurrent()) return
         if (!Array.isArray(value?.items)) throw new Error('session/list did not return an items array')
         if (!value.items.every(isSessionSummaryRow)) {

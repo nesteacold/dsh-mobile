@@ -72,7 +72,7 @@ function fakeGateway() {
         return { ok: true, value: { name: 'a.bin', data: new Uint8Array(REMOTE_BINARY_CHUNK_BYTES + 10).fill(7) } }
       }
       if (endpoint === 'session/list') return { ok: true, value: { items: [{ sessionId: gateway.visibleSessionId }] } }
-      if (endpoint === 'session/modelCatalog') {
+      if (endpoint === 'session/modelCatalog' || endpoint === 'models/catalog') {
         return { ok: true, value: { default: { provider: 'deepseek', model: 'deepseek-chat' },
           groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }] }], failures: [] } }
       }
@@ -336,7 +336,7 @@ const SCOPE_TABLE = {
     // The caller's own grant snapshot; the only remoteAccess endpoint (T11f).
     'remoteAccess/follow'],
   'prompt:send': ['session/prompt', 'session/create', 'session/cancel',
-    'session/updateQueue', 'session/modelCatalog',
+    'session/updateQueue', 'session/modelCatalog', 'models/catalog',
     'subagents/interruptByParent', 'subagents/prompt', 'messageFeedback/put', 'messageFeedback/delete', 'job/kill',
     'goals/create', 'goals/edit', 'goals/pause', 'goals/resume', 'goals/clear', 'goals/complete',
     'workspace/rename'],
@@ -465,6 +465,9 @@ test('T2: scope mapping — each scope allows exactly its endpoints and refuses 
 test('T2a: the model catalog is prompt:send; selectModel is sessions:author (spec 012); initializeDefaultModel writes the Host global default, so settings:write', () => {
   assert.deepEqual(authorizeEndpoint(holding('prompt:send'), 'session/modelCatalog'), { ok: true, scope: 'prompt:send' })
   assert.equal(authorizeEndpoint(holding('sessions:read'), 'session/modelCatalog').ok, false)
+  // DSH 0.2.3-alpha.4 renamed the catalog; the new name needs exactly the same scope.
+  assert.deepEqual(authorizeEndpoint(holding('prompt:send'), 'models/catalog'), { ok: true, scope: 'prompt:send' })
+  assert.equal(authorizeEndpoint(holding('sessions:read'), 'models/catalog').ok, false)
   // Selecting one session's model is a session action: `sessions:author`, and
   // settings:write does NOT reach it any more (nor does it need to).
   const selectOthers = SCOPES.filter((name) => name !== 'sessions:author')
@@ -1853,6 +1856,7 @@ test('T10g: session/selectModel is sessions:author (spec 012 FR-007); initialize
   assert.deepEqual(globalDefault, startDefault, 'the Host global default is unchanged after the refused calls')
   // The model list stays under prompt:send.
   assert.equal((await call(ws, 'session/modelCatalog')).ok, true)
+  assert.equal((await call(ws, 'models/catalog')).ok, true)
   // settings:write alone no longer reaches selectModel — it is a session action.
   const { ws: settingsOnly } = await desktop(instance, [...wsStandard, 'settings:write'], 'deskset0-0000-4000-8000-000000000014')
   const stillRefused = await call(settingsOnly, 'session/selectModel', { request: { sessionId: 's1', provider: 'anything', model: 'anything' } })

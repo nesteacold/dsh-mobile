@@ -29,6 +29,8 @@ const gateway = {
     if (call.namespace === 'session' && call.method === 'page') {
       return { records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1, data: {} } }], hasMore: false }
     }
+    // An alpha.2 Host exports no `models/catalog`: the adapter must fall back.
+    if (call.namespace === 'models' && call.method === 'catalog') throw Object.assign(new Error('typert gateway: models/catalog: no active Remote method exports this endpoint'), { code: 'gateway/invocation-unavailable' })
     if (call.namespace === 'session' && call.method === 'modelCatalog') {
       return {
         default: { provider: 'deepseek', model: 'chat' },
@@ -317,6 +319,7 @@ await assert.rejects(() => badHost.sessions.history({ sessionId: 's1' }), { code
   })
   const subagentGateway = {
     async invoke(call) {
+      if (call.namespace === 'models' && call.method === 'catalog') throw Object.assign(new Error('typert gateway: models/catalog: no active Remote method exports this endpoint'), { code: 'gateway/invocation-unavailable' })
       if (call.namespace === 'session' && call.method === 'modelCatalog') {
         return {
           default: { provider: 'deepseek', model: 'chat' }, routableProviders: ['deepseek'],
@@ -418,4 +421,68 @@ await assert.rejects(() => badHost.sessions.history({ sessionId: 's1' }), { code
     `a subagent must not surface session/agent-busy (got ${inherited?.code})`)
   assert.match(inherited.message, /inherits the model/)
   assert.equal(inherited.message.includes(ROOT), false, 'the refusal must not name the parent session')
+}
+
+// DSH 0.2.3-alpha.4 renamed `session/modelCatalog` to `models/catalog`. The adapter asks
+// the new name first and falls back to the old one only on "not exported", then
+// remembers which one worked.
+{
+  const catalogValue = {
+    default: { provider: 'deepseek', model: 'chat' }, routableProviders: ['deepseek'],
+    groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'chat', name: 'Chat' }] }], failures: [],
+  }
+  const unavailable = (endpoint) => Object.assign(
+    new Error(`typert gateway: ${endpoint}: no active Remote method exports this endpoint`),
+    { code: 'gateway/invocation-unavailable' })
+  const catalogHost = (handler) => {
+    const asked = []
+    const adapter = createDshHostAdapter({
+      async invoke(call) {
+        const endpoint = `${call.namespace}/${call.method}`
+        asked.push(endpoint)
+        return handler(endpoint)
+      },
+      async stream() { throw new Error('unexpected stream') },
+    }, peer)
+    return { adapter, asked }
+  }
+
+  // alpha.4 Host: `models/catalog` answers, the old name is never asked.
+  const modern = catalogHost((endpoint) => {
+    if (endpoint === 'models/catalog') return catalogValue
+    throw unavailable(endpoint)
+  })
+  assert.deepEqual((await modern.adapter.llm.models()).groups, catalogValue.groups)
+  assert.deepEqual(modern.asked, ['models/catalog'])
+
+  // alpha.2 Host: the new name is refused as unavailable, the old one answers, and the
+  // next call goes straight to the old name.
+  const legacy = catalogHost((endpoint) => {
+    if (endpoint === 'session/modelCatalog') return catalogValue
+    throw unavailable(endpoint)
+  })
+  assert.deepEqual((await legacy.adapter.llm.models()).groups, catalogValue.groups)
+  assert.deepEqual(legacy.asked, ['models/catalog', 'session/modelCatalog'])
+  await legacy.adapter.llm.models()
+  assert.deepEqual(legacy.asked, ['models/catalog', 'session/modelCatalog', 'session/modelCatalog'],
+    'a Host known to be on the old name is not probed with the new one again')
+
+  // The message alone ("no active Remote method") is also an unavailable signal.
+  const bare = catalogHost((endpoint) => {
+    if (endpoint === 'session/modelCatalog') return catalogValue
+    throw new Error('typert gateway: models/catalog: no active Remote method exports this endpoint')
+  })
+  assert.deepEqual((await bare.adapter.llm.models()).groups, catalogValue.groups)
+
+  // Any other failure is a real failure: no fallback, the error reaches the caller.
+  const broken = catalogHost((endpoint) => {
+    throw Object.assign(new Error('boom'), { code: 'internal' })
+  })
+  await assert.rejects(() => broken.adapter.llm.models(), { code: 'internal' })
+  assert.deepEqual(broken.asked, ['models/catalog'], 'only "not exported" falls back')
+
+  // Both names unavailable: the last refusal is reported.
+  const neither = catalogHost((endpoint) => { throw unavailable(endpoint) })
+  await assert.rejects(() => neither.adapter.llm.models(), { code: 'gateway/invocation-unavailable', message: /session\/modelCatalog/ })
+  assert.deepEqual(neither.asked, ['models/catalog', 'session/modelCatalog'])
 }

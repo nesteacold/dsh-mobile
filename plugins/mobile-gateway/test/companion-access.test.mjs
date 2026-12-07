@@ -74,6 +74,8 @@ const FULL = mobile(['sessions:read', 'prompt:send', 'approval:respond'])
 
 test('endpoint mapping: the companion reads, prompt/cancel and the spec 011 authoring set', () => {
   assert.deepEqual(Object.keys(COMPANION_ENDPOINTS).sort(), [
+    // DSH 0.2.3-alpha.4 renamed the catalog to `models/catalog`; an alpha.2 Host still exports the old name.
+    'models/catalog',
     // Spec 018 item 3: the three READ-ONLY schedule endpoints; every mutation stays unlisted.
     'schedule/catalog', 'schedule/list', 'schedule/view',
     'session/cancel', 'session/create', 'session/events', 'session/follow', 'session/list',
@@ -101,12 +103,14 @@ test('endpoint mapping: spec 011 opens exactly four authoring endpoints, all on 
       .filter(([, entry]) => entry.scope === contract.AUTHORING_SCOPE)
       .map(([action]) => action)
       .sort(),
-    ['session/create', 'session/modelCatalog', 'session/rename', 'session/selectModel', 'workspace/archiveSession', 'workspace/follow'],
+    ['models/catalog', 'session/create', 'session/modelCatalog', 'session/rename', 'session/selectModel', 'workspace/archiveSession', 'workspace/follow'],
   )
   assert.equal(contract.AUTHORING_SCOPE, 'sessions:author')
   assert.equal(COMPANION_ENDPOINTS['workspace/follow'].resource, 'global')
   assert.equal(COMPANION_ENDPOINTS['session/create'].resource, 'global')
   assert.equal(COMPANION_ENDPOINTS['session/modelCatalog'].resource, 'global')
+  assert.deepEqual(COMPANION_ENDPOINTS['models/catalog'], COMPANION_ENDPOINTS['session/modelCatalog'],
+    'the renamed catalog has the same scope and resource as the old name')
   // A session resource, so DSH refuses a session the device cannot address.
   assert.equal(COMPANION_ENDPOINTS['session/selectModel'].resource, SESSION_RESOURCE_KIND)
   // Revision 11: same rule for rename and archive — never a global grant.
@@ -463,7 +467,7 @@ test('duplicate scopes in a stored record do not change the grant', () => {
 // Spec 011 — sessions:author (a paired device may create a session and pick a model)
 // ---------------------------------------------------------------------------
 
-const AUTHORING_ACTIONS = ['session/create', 'session/modelCatalog', 'workspace/follow']
+const AUTHORING_ACTIONS = ['session/create', 'session/modelCatalog', 'models/catalog', 'workspace/follow']
 // Revision 11: `session/rename` and `workspace/archiveSession` left the carve-out list;
 // they are authoring endpoints on the session resource (asserted in the positive matrix).
 const CARVE_OUT_ENDPOINTS = [
